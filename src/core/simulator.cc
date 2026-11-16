@@ -273,6 +273,52 @@ double BowlGeometry::cup_volume_below_mm3(double height_mm) const
     return M_PI * a / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1); // frustum of height a
 }
 
+void BowlSize::apply_to(BowlGeometry &g) const
+{
+    g.depth_mm = depth_mm;
+    g.top_diameter_mm = rim_diameter_mm;
+    g.bottom_diameter_mm = floor_diameter_mm;
+    g.lid_headroom_mm = lid_rise_mm;
+    g.lid_plateau_diameter_mm = lid_plateau_diameter_mm;
+}
+
+const std::vector<BowlSize> &compiled_bowl_sizes()
+{
+    // As lab37's volume_fill_settings(): the 44 oz bowl takes the same lid and sauce cups.
+    static const std::vector<BowlSize> sizes = {
+        {.name = "Bowl32Oz",
+         .label = "32 oz",
+         .capacity_oz = 32.0,
+         .depth_mm = 45.0,
+         .rim_diameter_mm = 180.0,
+         .floor_diameter_mm = 160.0,
+         .lid_rise_mm = 5.0,
+         .lid_plateau_diameter_mm = 160.0},
+        {.name = "Bowl44Oz",
+         .label = "44 oz",
+         .capacity_oz = 44.0,
+         .depth_mm = 60.0,
+         .rim_diameter_mm = 180.0,
+         .floor_diameter_mm = 160.0,
+         .lid_rise_mm = 5.0,
+         .lid_plateau_diameter_mm = 160.0},
+    };
+    return sizes;
+}
+
+const BowlSize &compiled_bowl_size(std::string_view name)
+{
+    const auto &sizes = compiled_bowl_sizes();
+    for (const BowlSize &s : sizes)
+    {
+        if (s.name == name)
+        {
+            return s;
+        }
+    }
+    return sizes.front();
+}
+
 double tallest_chunk_mm(const std::vector<BowlItem> &items)
 {
     double tallest = 0.0;

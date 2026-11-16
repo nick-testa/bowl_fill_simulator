@@ -2,6 +2,8 @@
 
 #include "core/costs.hh"
 #include "core/menu_model.hh"
+#include "core/portioner.hh"
+#include "core/takt.hh"
 #include "core/simulator.hh"
 
 #include <QStringList>
@@ -36,6 +38,10 @@ struct BuilderContext {
     std::function<QString(const Menu &)> max_fill_source;
     /// The overfill chance a bowl is flagged at (Settings → Dispense).
     std::function<double()> risk_limit;
+    /// Each station's portioner cup (Settings → Portioner cups).
+    std::function<PortionerSettings()> portioner;
+    /// The ideal single-bowl time for items at their final_g and the picked sauces.
+    std::function<BowlTime(const Menu &, const std::vector<BowlItem> &, const QStringList &)> bowl_time;
 };
 
 /// A bowl as the builder has it, for Dynamic Portioning to start from.
@@ -74,6 +80,8 @@ public:
 
 signals:
     void changed();
+    /// A brand was chosen in the builder.
+    void brand_shown(const QString &brand);
 
 private:
     const Menu *menu() const;
@@ -109,6 +117,8 @@ private:
     QLabel *fill_value_ = nullptr, *fill_note_ = nullptr;
     QLabel *weight_value_ = nullptr, *volume_value_ = nullptr, *cost_value_ = nullptr;
     QLabel *risk_note_ = nullptr;
+    QLabel *portioner_note_ = nullptr;   ///< a portion needing more than one portioner cup
+    QLabel *time_note_ = nullptr;        ///< the ideal bowl time
     QPushButton *to_max_ = nullptr;   ///< scales the proportions to a full bowl
     QVBoxLayout *rows_ = nullptr;
     QLabel *empty_note_ = nullptr;

@@ -33,8 +33,10 @@ namespace {
 /// The golden ratio's two parts, as layout stretch factors: 61.8 to 38.2.
 constexpr int kMajor = 618, kMinor = 382;
 /// The column of panels stays readable however the window is sized: never cramped,
-/// never a stretched form.
-constexpr int kMinColumn = 400, kMaxColumn = 640;
+/// never a stretched form. The minimum fits an ingredient row (swatch, name, %, amount
+/// and cost: 378 px) inside a panel's margins and scrollbar (42 px); any narrower and
+/// the cost is cut off, since the panels never scroll sideways.
+constexpr int kMinColumn = 424, kMaxColumn = 640;
 
 /// A portion for an ingredient whose menu sets none, so it still shows in the bowl.
 constexpr double kFallbackPortionG = 50.0;
@@ -228,6 +230,11 @@ BowlBuilder::BowlBuilder(BuilderContext context, QWidget *parent)
     tv->addWidget(fill_note_);
     risk_note_ = make_label("", "lead");
     tv->addWidget(risk_note_);
+    portioner_note_ = make_label("", "lead");
+    portioner_note_->setVisible(false);
+    tv->addWidget(portioner_note_);
+    time_note_ = make_label("", "lead");
+    tv->addWidget(time_note_);
     // Set the proportions however looks right, then scale them up (or down) together.
     auto *buttons = new QHBoxLayout;
     buttons->setSpacing(space::sm);
@@ -321,6 +328,7 @@ void BowlBuilder::on_brand_changed()
     const Menu *m = menu();
     if (!m) return;
     QSettings().setValue("builder/brand", qs(m->brand));
+    emit brand_shown(qs(m->brand));
 
     loading_ = true;
     bases_->set_options(qsl(m->names_of(Kind::Base)));
@@ -620,6 +628,9 @@ void BowlBuilder::recompute()
     const std::vector<QColor> colours = band_colours(r.items, f.per_item_oz);
     const BowlCost cost = cost_bowl(r.items, *ctx_.costs);
 
+    const PortionerSettings portioner = ctx_.portioner ? ctx_.portioner() : PortionerSettings{};
+    std::vector<PortionerCheck> cup_flags;
+
     // ---- the rows -----------------------------------------------------------
     std::vector<BowlEditor::Layer> layers;
     for (size_t i = 0; i < row_widgets_.size() && i < r.items.size(); ++i) {
@@ -639,10 +650,19 @@ void BowlBuilder::recompute()
                                 .arg(units::volume(f.per_item_oz[i], true)));
         // More than the robot will give of it: Dynamic Portioning can only start there.
         const bool past_max = it.max_g > 0 && it.start_g > it.max_g + 0.5;
-        row.amount->setStyleSheet(past_max ? QString("color:%1;").arg(pal.over.name()) : QString());
-        row.amount->setToolTip(past_max ? QString("More than the robot dispenses of it: this "
-                                                  "menu's max is %1 g.").arg(std::round(it.max_g))
-                                        : QString());
+        const PortionerCheck cup = portioner_check(it, it.start_g, portioner);
+        if (cup.flagged()) cup_flags.push_back(cup);
+        row.amount->setStyleSheet(past_max || cup.flagged() ? QString("color:%1;").arg(pal.over.name())
+                                                            : QString());
+        QStringList amount_tip;
+        if (past_max)
+            amount_tip << QString("More than the robot dispenses of it: this menu's max is %1 g.")
+                              .arg(std::round(it.max_g));
+        if (cup.flagged())
+            amount_tip << QString("Needs %1 portioner cups (%2 ml, %3% of one), so its station "
+                                  "cannot fill it ahead of the bowl.")
+                              .arg(cup.cups).arg(std::round(cup.ml)).arg(std::round(cup.share * 100));
+        row.amount->setToolTip(amount_tip.join("\n"));
         const BowlCostLine *line = i < cost.lines.size() ? &cost.lines[i] : nullptr;
         row.cost->setText(line ? QString("$%1%2").arg(line->cost, 0, 'f', 2)
                                      .arg(line->known ? "" : " *")
@@ -705,6 +725,51 @@ void BowlBuilder::recompute()
                                "Settings → Dispense are shown in red.");
     } else {
         risk_note_->setText("");
+    }
+
+    if (!cup_flags.empty()) {
+        QStringList parts;
+        for (const PortionerCheck &c : cup_flags)
+            parts << QString("%1 %2 g (%3 ml): <b>%4 cups</b>")
+                         .arg(qs(c.ingredient)).arg(std::round(c.grams)).arg(std::round(c.ml)).arg(c.cups);
+        portioner_note_->setText(
+            QString("<span style='color:%1'>\u26a0 More than %2% of a portioner cup: %3. Its "
+                    "station cannot fill ahead of the bowl.</span>")
+                .arg(pal.over.name()).arg(std::round(portioner.fill_share * 100)).arg(parts.join(", ")));
+        portioner_note_->setToolTip(QString("A portioner cup holds %1 ml; a portion over %2 ml (%3%) "
+                                            "is counted as needing another. Settings → Portioner cups.")
+                                        .arg(portioner.capacity_ml, 0, 'f', 0)
+                                        .arg(portioner.usable_ml(), 0, 'f', 0)
+                                        .arg(std::round(portioner.fill_share * 100)));
+    }
+    portioner_note_->setVisible(!cup_flags.empty());
+
+    if (ctx_.bowl_time && f.grams > 0) {
+        std::vector<BowlItem> dispensed = r.items;
+        for (BowlItem &it : dispensed) it.final_g = it.start_g;
+        const BowlTime t = ctx_.bowl_time(*m, dispensed, sauces_->picked());
+        int extra_cups = 0, defaults = 0;
+        for (const BowlTimeLine &l : t.stops) {
+            extra_cups += l.cups - 1;
+            defaults += l.source == TimeSource::Default;
+        }
+        time_note_->setText(
+            QString("Ideal bowl time: <b>%1 s</b>%2")
+                .arg(t.total_s, 0, 'f', 0)
+                .arg(extra_cups > 0 ? QString(" <span style='color:%1'>(incl. %2 extra portioner "
+                                              "cup%3)</span>")
+                                          .arg(pal.over.name()).arg(extra_cups)
+                                          .arg(extra_cups == 1 ? "" : "s")
+                                    : QString()));
+        time_note_->setToolTip(QString("One bowl with the line to itself: %1 s at the stations, "
+                                       "%2 s on the conveyor.%3 Dynamic Portioning breaks it down "
+                                       "stop by stop.")
+                                   .arg(t.station_s, 0, 'f', 1).arg(t.transit_s, 0, 'f', 1)
+                                   .arg(defaults > 0 ? QString(" %1 stop%2 use a default time.")
+                                                           .arg(defaults).arg(defaults == 1 ? "" : "s")
+                                                     : QString()));
+    } else {
+        time_note_->setText("");
     }
 
     const QStringList sauces = sauces_->picked();

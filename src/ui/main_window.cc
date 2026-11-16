@@ -4,7 +4,9 @@
 #include "core/fitted_curves.hh"
 #include "core/manual_entry.hh"
 #include "core/measurements.hh"
+#include "core/portioner.hh"
 #include "core/step_table.hh"
+#include "core/text.hh"
 
 #include "bowl_diagram.hh"
 #include "ingredient_colours.hh"
@@ -16,6 +18,7 @@
 #include "mapping_dialog.hh"
 #include "theme.hh"
 #include "units.hh"
+#include "bowl_size_prefs.hh"
 
 #include <QApplication>
 #include <QBoxLayout>
@@ -39,6 +42,9 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMessageBox>
 #include <QLineEdit>
@@ -49,6 +55,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSet>
 #include <QSettings>
 #include <QSplitter>
@@ -177,7 +184,7 @@ QPushButton *make_toggle(const QString &text)
 }
 
 /// A segmented control: mutually exclusive options sharing one outline.
-QFrame *segment(std::initializer_list<QPushButton *> buttons)
+QFrame *segment(const std::vector<QPushButton *> &buttons)
 {
     auto *frame = new QFrame;
     frame->setObjectName("segment");
@@ -295,6 +302,41 @@ private:
     Commit commit_;
 };
 
+/// The width the ingredient-name column needs for its longest name and swatch, with the
+/// item padding either side and a little air before the first number.
+int breakdown_name_width(const QTableWidget *table)
+{
+    const QFontMetrics fm(theme::font(theme::Text::Body));
+    int name_w = table->horizontalHeader()->sectionSizeHint(0);
+    for (int r = 0; r < table->rowCount(); ++r)
+        if (const QTableWidgetItem *it = table->item(r, 0))
+            name_w = std::max(name_w, fm.horizontalAdvance(it->text()) + table->iconSize().width()
+                                          + theme::space::sm);
+    return name_w + theme::space::lg + theme::space::xl;
+}
+
+///
+/// Sizes the name column to the table's width. With room to spare it stretches; without,
+/// it keeps the names' own width and the table scrolls sideways, rather than the stretch
+/// squeezing the names to nothing in a narrow window. The table is sized to its rows,
+/// and to the scrollbar when it shows.
+///
+void fit_breakdown_names(QTableWidget *table)
+{
+    QHeaderView *header = table->horizontalHeader();
+    const int names = breakdown_name_width(table);
+    int numbers = 0;
+    for (int c = 1; c < table->columnCount(); ++c) numbers += table->columnWidth(c);
+    const bool fits = table->width() - 2 * table->frameWidth() >= names + numbers;
+    header->setSectionResizeMode(0, fits ? QHeaderView::Stretch : QHeaderView::Interactive);
+    if (!fits) header->resizeSection(0, names);
+    table->setHorizontalScrollBarPolicy(fits ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAlwaysOn);
+    const int bar = fits ? 0 : table->horizontalScrollBar()->sizeHint().height();
+    table->setFixedHeight(header->sizeHint().height()
+                          + table->verticalHeader()->defaultSectionSize() * table->rowCount() + 2
+                          + bar);
+}
+
 ///
 /// Fills the finished-bowl table, which doubles as the bowl diagram's legend (each
 /// name carries the swatch of its band) and is where a chef edits portions: cells
@@ -375,25 +417,14 @@ void fill_breakdown(QTableWidget *table, const QStringList &headers,
                                           editable ? 64 : 0));
     }
     table->setColumnWidth(columns - 1, 28);
-    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    table->setFixedHeight(table->horizontalHeader()->sizeHint().height()
-                          + table->verticalHeader()->defaultSectionSize()
-                                * static_cast<int>(rows.size())
-                          + 2);
+    fit_breakdown_names(table);
 }
 
 /// The width the table needs to show every column at its content width, the
 /// ingredient names included. Anything wider is whitespace in the name column.
 int breakdown_natural_width(const QTableWidget *table)
 {
-    const QFontMetrics fm(theme::font(theme::Text::Body));
-    int name_w = table->horizontalHeader()->sectionSizeHint(0);
-    for (int r = 0; r < table->rowCount(); ++r)
-        if (const QTableWidgetItem *it = table->item(r, 0))
-            name_w = std::max(name_w, fm.horizontalAdvance(it->text()) + table->iconSize().width()
-                                          + theme::space::sm);
-    // Item padding either side, plus a little air before the first number.
-    int w = name_w + theme::space::lg + theme::space::xl;
+    int w = breakdown_name_width(table);
     for (int c = 1; c < table->columnCount(); ++c) w += table->columnWidth(c);
     return w + 2 * table->frameWidth();
 }
@@ -458,7 +489,7 @@ namespace {
 ///
 class BowlCard : public QWidget {
 public:
-    enum class Mode { Unset, Wide, Medium, Stacked };
+    enum class Mode { Unset, Wide, Medium, Stacked, Narrow };
     static constexpr int kBigPhoto = 250, kSmallPhoto = 120;
 
     BowlCard(QWidget *bowl, int bowl_width, QWidget *photos, QWidget *table,
@@ -469,6 +500,9 @@ public:
           set_photo_height_(std::move(set_photo_height))
     {
         setObjectName("clear");
+        // The card picks its layout from the width it is given, so its widest layout
+        // must not set a minimum it could otherwise get out of by stacking.
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         left_ = new QWidget;
         left_->setObjectName("clear");
         left_->setFixedWidth(bowl_width_);
@@ -493,6 +527,8 @@ public:
             want = Mode::Wide;
         else if (width() >= bowl_width_ + gap + table_w)
             want = Mode::Medium;
+        else if (width() < bowl_width_ + gap + photos_width_(kSmallPhoto))
+            want = Mode::Narrow;
         // Wide pins the table to its content width, so the name column carries no
         // slack; the other layouts let it fill what is left. Reapplied even when
         // the mode holds, because the content width follows the model and units.
@@ -530,6 +566,14 @@ public:
             grid_->addWidget(photos_, 0, 1, Qt::AlignTop | Qt::AlignLeft);
             grid_->addWidget(table_, 1, 0, 1, 3);
             grid_->setColumnStretch(2, 1);
+            break;
+        case Mode::Narrow:
+            // Too narrow for the photos beside the bowl: they go under it, and the
+            // table under both.
+            left_layout_->addWidget(photos_, 0, Qt::AlignHCenter);
+            grid_->addWidget(left_, 0, 0, Qt::AlignTop | Qt::AlignHCenter);
+            grid_->addWidget(table_, 1, 0);
+            grid_->setColumnStretch(0, 1);
             break;
         }
     }
@@ -581,6 +625,15 @@ MainWindow::MainWindow(const QString &asset_dir, QWidget *parent)
     std::string cost_err;
     if (!costs_.load_csv(ss(asset_dir_ + "/data/ingredient_costs.csv"), &cost_err))
         load_warnings_ << QString("ingredient_costs.csv: %1").arg(qs(cost_err));
+    {
+        std::string err;
+        if (!takt_.load_dispense_csv(ss(asset_dir_ + "/data/dispense_times.csv"), &err))
+            load_warnings_ << QString("dispense_times.csv: %1").arg(qs(err));
+        if (!takt_.load_transit_csv(ss(asset_dir_ + "/data/station_transit.csv"), &err))
+            load_warnings_ << QString("station_transit.csv: %1").arg(qs(err));
+        if (!takt_.load_aliases_csv(ss(asset_dir_ + "/data/dispense_time_aliases.csv"), &err))
+            load_warnings_ << QString("dispense_time_aliases.csv: %1").arg(qs(err));
+    }
 
     // Restore the display preferences before the first paint, so nothing is built
     // in one unit and relabelled in the other.
@@ -591,14 +644,8 @@ MainWindow::MainWindow(const QString &asset_dir, QWidget *parent)
     if (prefs.contains("theme/dark")) theme::set_dark(prefs.value("theme/dark").toBool());
 
     build_ui();
-    if (units::metric()) {
-        const QSignalBlocker block(capacity_);
-        capacity_->setDecimals(0);
-        capacity_->setSingleStep(25);
-        capacity_->setValue(units::from_oz(32));
-        if (capacity_label_) capacity_label_->setText("Functional fill (ml)");
-    }
     reload_theme();
+    load_tuned();
     // After build_ui: the status line it updates lives there.
     load_warnings_ << reload_measurements();
     populate_brand();
@@ -635,12 +682,13 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                                   (centralWidget()->width() - kMaxPage) / 2 + space::xl);
         centralWidget()->layout()->setContentsMargins(side, space::lg, side, space::lg);
     }
+    if (event->type() == QEvent::Resize && watched == breakdown_) fit_breakdown_names(breakdown_);
     return QMainWindow::eventFilter(watched, event);
 }
 
 void MainWindow::build_ui()
 {
-    setWindowTitle("Bowl Fill Simulator");
+    setWindowTitle("Crystal Bowl");
     resize(1440, 940);
 
     auto *central = new QWidget;
@@ -666,7 +714,12 @@ void MainWindow::build_ui()
     ctx.max_fill = [this](const Menu &m) { return max_fill(m); };
     ctx.max_fill_source = [this](const Menu &m) { return max_fill_source(m); };
     ctx.risk_limit = [this] { return risk_pct_->value() / 100.0; };
+    ctx.portioner = [this] { return portioner_settings(); };
+    ctx.bowl_time = [this](const Menu &m, const std::vector<BowlItem> &items, const QStringList &sauces) {
+        return bowl_time_for(m, items, sauces);
+    };
     builder_ = new BowlBuilder(std::move(ctx));
+    connect(builder_, &BowlBuilder::brand_shown, this, &MainWindow::alert_portioner);
     body_->insertWidget(static_cast<int>(View::Builder), builder_);
     root->addWidget(body_, 1);
 
@@ -684,12 +737,31 @@ QWidget *MainWindow::build_header()
     h->setContentsMargins(0, 0, 0, 0);
     h->setSpacing(space::md);
 
+    // The app's mark, leading the title and as tall as the title block beside it.
+    {
+        constexpr int kMark = 56;
+        auto *mark = new QLabel;
+        mark->setObjectName("clear");
+        const qreal dpr = devicePixelRatioF();
+        QPixmap px = QPixmap(":/better_crystal_bowl.png")
+                         .scaled(QSize(kMark, kMark) * dpr, Qt::KeepAspectRatio,
+                                 Qt::SmoothTransformation);
+        px.setDevicePixelRatio(dpr);
+        mark->setPixmap(px);
+        mark->setFixedSize(kMark, kMark);
+        mark->setToolTip("Crystal Bowl");
+        h->addWidget(mark, 0, Qt::AlignVCenter);
+        h->addSpacing(-space::xs);   // tie the mark to its title
+    }
+
     auto *titles = new QVBoxLayout;
     titles->setSpacing(0);
-    auto *title = new QLabel("Bowl Fill Simulator");
+    auto *title = new QLabel("Crystal Bowl");
     title->setObjectName("title");
     titles->addWidget(title);
-    titles->addWidget(make_label("Lab37 · assembly line portioning", "subtitle"));
+    QLabel *subtitle = make_label("Lab37 · assembly line portioning", "subtitle");
+    subtitle->setWordWrap(false);
+    titles->addWidget(subtitle);
     h->addLayout(titles);
     h->addStretch(1);
 
@@ -702,6 +774,26 @@ QWidget *MainWindow::build_header()
     connect(unit_oz_, &QPushButton::clicked, this, [this] { set_units(false); });
     connect(unit_ml_, &QPushButton::clicked, this, [this] { set_units(true); });
     h->addWidget(segment({unit_oz_, unit_ml_}));
+
+    // The robot's bowl, as lab37's BowlSize; each size's measurements are in the drawer.
+    {
+        const QString picked = bowl_prefs::selected_name();
+        const auto &sizes = compiled_bowl_sizes();
+        std::vector<QPushButton *> buttons;
+        for (int i = 0; i < static_cast<int>(sizes.size()); ++i) {
+            QPushButton *b = make_toggle(qs(sizes[i].label));
+            b->setToolTip(QString("Plan for the %1 bowl (%2), as a robot whose bowl_size is "
+                                  "%2. Its bowl and lid are under Settings → Bowl & lid.")
+                              .arg(qs(sizes[i].label), qs(sizes[i].name)));
+            if (qs(sizes[i].name) == picked) bowl_index_ = i;
+            connect(b, &QPushButton::clicked, this, [this, i] { set_bowl_size(i); });
+            buttons.push_back(b);
+        }
+        for (int i = 0; i < static_cast<int>(buttons.size()); ++i)
+            buttons[i]->setChecked(i == bowl_index_);
+        bowl_buttons_ = buttons;
+        h->addWidget(segment(buttons));
+    }
     h->addSpacing(space::sm);
 
     issues_ = new QPushButton;
@@ -722,6 +814,15 @@ QWidget *MainWindow::build_header()
     fit_state_->setVisible(false);
     connect(fit_state_, &QPushButton::clicked, this, &MainWindow::show_fit_state);
     h->addWidget(fit_state_);
+
+    // As loud: a tuned curve changes every bowl it is in, and is easy to forget.
+    tuned_state_ = new QPushButton;
+    tuned_state_->setObjectName("issues");
+    tuned_state_->setCursor(Qt::PointingHandCursor);
+    tuned_state_->setVisible(false);
+    connect(tuned_state_, &QPushButton::clicked, this,
+            [this] { show_settings_page(measurements_page_); });
+    h->addWidget(tuned_state_);
 
     estimates_ = new QPushButton;
     estimates_->setObjectName("estimates");
@@ -760,7 +861,7 @@ QWidget *MainWindow::build_header()
     about_->setToolTip(QString(kIntroText).arg(units::suffix()));
     connect(about_, &QPushButton::clicked, this, [this] {
         QMessageBox box(this);
-        box.setWindowTitle("About the simulator");
+        box.setWindowTitle("About Crystal Bowl");
         box.setTextFormat(Qt::RichText);
         box.setText(QString(kIntroText).arg(units::suffix()));
         box.exec();
@@ -802,6 +903,179 @@ void MainWindow::load_fitted()
     fit_state_->setText(status.state == FitState::Stale ? "Fitted curves out of date"
                                                         : "Curves not fitted");
     fit_state_->setToolTip(fit_message_);
+}
+
+void MainWindow::load_tuned()
+{
+    std::map<std::string, TunedCurve> tuned;
+    const QVariantMap saved = QSettings().value("curves/tuned").toMap();
+    for (auto it = saved.begin(); it != saved.end(); ++it) {
+        const QVariantList v = it.value().toList();
+        if (v.size() == 2)
+            tuned[ss(it.key())] = {v[0].toDouble() / CurveSet::kMlPerFlOz, v[1].toDouble()};
+    }
+    curves_.set_tuned(std::move(tuned));
+}
+
+void MainWindow::store_tuned(std::map<std::string, TunedCurve> tuned)
+{
+    QVariantMap saved;   // in ml, as the Catalog and the Curve Tuner give them
+    for (const auto &[name, t] : tuned)
+        saved[qs(name)] = QVariantList{t.K * CurveSet::kMlPerFlOz, t.p};
+    QSettings().setValue("curves/tuned", saved);
+    curves_.set_tuned(std::move(tuned));
+    update_tuned_state();
+    mark_settings();
+    recompute();
+}
+
+void MainWindow::update_tuned_state()
+{
+    int n = 0;
+    for (const auto &[name, t] : curves_.tuned())
+        if (const Fit *f = curves_.fit(name); f && f->tuned) ++n;
+    tuned_state_->setVisible(n > 0);
+    tuned_state_->setText(n == 1 ? QString("1 curve tuned by hand")
+                                 : QString("%1 curves tuned by hand").arg(n));
+    tuned_state_->setToolTip("Every bowl uses these in place of the fitted curves. "
+                             "Settings \u2192 Measurements resets them.");
+}
+
+void MainWindow::fill_tuned_rows()
+{
+    // A fresh grid each time; the old one may hold the button that asked for this.
+    auto *layout = tuned_rows_->layout();
+    while (QLayoutItem *item = layout->takeAt(0)) {
+        if (item->widget()) item->widget()->deleteLater();
+        delete item;
+    }
+    auto *grid_host = new QWidget;
+    grid_host->setObjectName("clear");
+    auto *grid = new QGridLayout(grid_host);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(space::sm);
+    grid->setVerticalSpacing(space::xs);
+    grid->setColumnStretch(0, 1);
+    layout->addWidget(grid_host);
+
+    const QStringList headers = {"Ingredient", "ml_at_1_g", "volume_exponent", "Fitted", ""};
+    for (int c = 0; c < headers.size(); ++c)
+        grid->addWidget(section_label(headers[c]), 0, c);
+
+    // Every ingredient with a curve of its own, then any unmeasured one tuned on its
+    // group's typical curve (from the Curve Tuner).
+    std::vector<std::string> names = curves_.ingredients();
+    for (const auto &[name, t] : curves_.tuned())
+        if (!curves_.untuned_fit(name)) names.push_back(name);
+
+    int r = 1;
+    for (const std::string &name : names) {
+        const Fit *base = curves_.tuning_base(name);
+        const Fit *now = curves_.fit(name);
+        if (!base || !now) continue;
+        auto *label = new QLabel(qs(name));
+        auto *k = make_spin(0.001, 100, 0.01, 4);
+        k->setValue(now->K * CurveSet::kMlPerFlOz);
+        k->setToolTip("ml at 1 g: the curve's scale");
+        auto *p = make_spin(0.1, 3, 0.005, 4);
+        p->setValue(now->p);
+        p->setToolTip("How volume grows with mass: 1 is proportional, below 1 compacts");
+        auto *fitted = make_label(QString("%1 · %2")
+                                      .arg(base->K * CurveSet::kMlPerFlOz, 0, 'f', 4)
+                                      .arg(base->p, 0, 'f', 4),
+                                  "note");
+        const bool measured = curves_.untuned_fit(name) != nullptr;
+        fitted->setToolTip(!measured ? QString("Nothing measured: the typical %1 curve")
+                                           .arg(qs(curves_.group_of(name)))
+                           : base->fitted ? QString("From data/fitted_curves.json")
+                                          : QString("Least squares on this ingredient's own points"));
+        auto *reset = new QPushButton(QString::fromUtf8("↺"));
+        reset->setObjectName("quiet");
+        reset->setToolTip("Back to the fitted curve");
+        reset->setVisible(now->tuned);
+
+        // Back at the fitted values, to the boxes' precision, the curve is untuned.
+        auto apply = [this, name, k, p, reset, label] {
+            const Fit *base = curves_.tuning_base(name);
+            if (!base) return;
+            auto tuned = curves_.tuned();
+            std::erase_if(tuned, [&](const auto &e) { return iequals(e.first, name); });
+            const bool same = std::abs(k->value() - base->K * CurveSet::kMlPerFlOz) < 5e-5
+                              && std::abs(p->value() - base->p) < 5e-5;
+            if (!same) tuned[name] = {k->value() / CurveSet::kMlPerFlOz, p->value()};
+            reset->setVisible(!same);
+            label->setStyleSheet(same ? QString() : QString("color: %1").arg(theme::palette().accent.name()));
+            store_tuned(std::move(tuned));
+        };
+        connect(k, &QDoubleSpinBox::valueChanged, this, apply);
+        connect(p, &QDoubleSpinBox::valueChanged, this, apply);
+        connect(reset, &QPushButton::clicked, this, [this, name] {
+            auto tuned = curves_.tuned();
+            std::erase_if(tuned, [&](const auto &e) { return iequals(e.first, name); });
+            store_tuned(std::move(tuned));
+            fill_tuned_rows();
+        });
+        if (now->tuned) label->setStyleSheet(QString("color: %1").arg(theme::palette().accent.name()));
+
+        grid->addWidget(label, r, 0);
+        grid->addWidget(k, r, 1);
+        grid->addWidget(p, r, 2);
+        grid->addWidget(fitted, r, 3);
+        grid->addWidget(reset, r, 4);
+        ++r;
+    }
+    update_tuned_state();
+}
+
+void MainWindow::paste_tuned()
+{
+    // One JSON object per line, as the Curve Tuner's "Edited curves" box gives them; a
+    // JSON array of the same objects works too.
+    const QString text = QApplication::clipboard()->text().trimmed();
+    QList<QJsonObject> objects;
+    if (const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8()); doc.isArray()) {
+        for (const QJsonValue &v : doc.array())
+            if (v.isObject()) objects << v.toObject();
+    } else {
+        for (const QString &line : text.split('\n', Qt::SkipEmptyParts)) {
+            const QJsonDocument d = QJsonDocument::fromJson(line.trimmed().toUtf8());
+            if (d.isObject()) objects << d.object();
+        }
+    }
+
+    auto tuned = curves_.tuned();
+    QStringList taken, skipped;
+    for (const QJsonObject &o : objects) {
+        const std::string name = ss(o.value("name").toString());
+        const double ml = o.value("ml_at_1_g").toDouble(), exponent = o.value("volume_exponent").toDouble();
+        if (name.empty() || !(ml > 0) || !(exponent > 0)) continue;
+        // Under the app's own spelling, so the row shows it.
+        std::string key = name;
+        for (const std::string &n : curves_.ingredients())
+            if (iequals(n, name)) key = n;
+        if (!curves_.tuning_base(key)) {
+            skipped << qs(name);
+            continue;
+        }
+        std::erase_if(tuned, [&](const auto &e) { return iequals(e.first, key); });
+        tuned[key] = {ml / CurveSet::kMlPerFlOz, exponent};
+        taken << qs(key);
+    }
+    if (taken.isEmpty() && skipped.isEmpty()) {
+        QMessageBox::information(this, "Nothing to paste",
+                                 "The clipboard holds no curves. In the Curve Tuner, press Copy "
+                                 "under Edited curves, then paste here.");
+        return;
+    }
+    store_tuned(std::move(tuned));
+    fill_tuned_rows();
+    if (!skipped.isEmpty())
+        QMessageBox::warning(this, "Some curves were not tuned",
+                             QString("No curve in the app goes by %1, so %2 left as %3. Tuned: %4.")
+                                 .arg(skipped.join(", "),
+                                      skipped.size() == 1 ? "it was" : "they were",
+                                      skipped.size() == 1 ? "it is" : "they are",
+                                      taken.isEmpty() ? QString("none") : taken.join(", ")));
 }
 
 void MainWindow::show_issues()
@@ -1087,19 +1361,9 @@ QWidget *MainWindow::build_settings()
     // ---- Bowl & lid --------------------------------------------------------
     {
         auto [v, page] = add_page("Bowl & lid",
-                                  "The real bowl, lid and sauce cups, measured 2026-10-12. "
-                                  "The functional fill is the line food is judged against.");
-        capacity_ = make_spin(1, 6000, 1, 0);
-        capacity_->setValue(32);
-        capacity_->setToolTip("How full a bowl is meant to be: 32 oz, a fill line a little "
-                              "below the rim of the real bowl. Food is judged against this "
-                              "line; the rim is the hard limit.");
-        connect(capacity_, &QDoubleSpinBox::valueChanged, this, [this] { recompute(); });
-        auto *cap_field = field("Functional fill (fl oz)", capacity_);
-        capacity_label_ = cap_field->findChild<QLabel *>();
-        v->addWidget(cap_field);
-        track_spin(page, capacity_, [] { return units::from_oz(32); });
-
+                                  "Each bowl size's bowl and lid, and the sauce cups they share. "
+                                  "Pick the size on the main page. The functional fill is the "
+                                  "line food is judged against.");
         heights_ = new QCheckBox("Judge fit by height under the lid");
         heights_->setChecked(prefs.value("geometry/enabled", true).toBool());
         heights_->setToolTip("Chunky pieces need room below the lid, not just their volume. "
@@ -1113,25 +1377,73 @@ QWidget *MainWindow::build_settings()
         geometry_note_ = make_label("", "note");
         v->addWidget(geometry_note_);
 
-        v->addWidget(section_label("Bowl"));
-        depth_ = dim("bowl/depth_mm", measured.depth_mm, 0, 200, 1, " mm");
-        depth_->setToolTip("Inside depth, floor to rim (measured: 45 mm).");
-        bowl_top_d_ = dim("bowl/top_diameter_mm", measured.top_diameter_mm, 0, 400, 1, " mm");
-        bowl_top_d_->setToolTip("Inside diameter at the rim (measured: 180 mm).");
-        bowl_bottom_d_ = dim("bowl/bottom_diameter_mm", measured.bottom_diameter_mm, 0, 400, 1,
-                             " mm");
-        bowl_bottom_d_->setToolTip("Inside diameter at the floor (measured: 160 mm).");
-        v->addLayout(field_row({field("Depth", depth_), field("Rim diameter", bowl_top_d_),
-                                field("Floor diameter", bowl_bottom_d_)}));
-        v->addWidget(section_label("Lid"));
-        headroom_ = dim("lid/headroom_mm", measured.lid_headroom_mm, 0, 50, 1, " mm");
-        headroom_->setToolTip("How far the inside of the lid rises above the rim in its "
-                              "centre (measured: about 5 mm).");
-        lid_plateau_d_ = dim("lid/plateau_diameter_mm", measured.lid_plateau_diameter_mm, 0,
-                             400, 1, " mm");
-        lid_plateau_d_->setToolTip("Across the lid's raised centre (measured: about 160 mm).");
-        v->addLayout(field_row({field("Rises", headroom_),
-                                field("Over a centre of", lid_plateau_d_)}));
+        // One section per lab37 BowlSize, its fields named as in the Catalog's
+        // volume_settings/bowls/<BowlSize> entry.
+        for (const BowlSize &compiled : compiled_bowl_sizes()) {
+            const BowlSize saved = bowl_prefs::saved(compiled);
+            BowlSizeControls c{.compiled = compiled};
+            auto size_dim = [&](const char *f, double saved_mm, double def, double hi,
+                                const QString &tip) {
+                QDoubleSpinBox *sp = make_spin(0, hi, 0.5, 1);
+                sp->setSuffix(" mm");
+                sp->setValue(saved_mm);
+                sp->setToolTip(tip.arg(def));
+                const QString key = bowl_prefs::key(compiled, f);
+                connect(sp, &QDoubleSpinBox::valueChanged, this, [this, key](double val) {
+                    QSettings().setValue(key, val);
+                    recompute();
+                });
+                track_spin(page, sp, [def] { return def; });
+                return sp;
+            };
+            v->addWidget(section_label(QString("%1 bowl (%2)").arg(qs(compiled.label),
+                                                                   qs(compiled.name))));
+            const bool metric = units::metric();
+            c.capacity = make_spin(1, 6000, metric ? 25 : 1, metric ? 0 : 1);
+            c.capacity->setValue(units::from_oz(saved.capacity_oz));
+            c.capacity->setToolTip(
+                QString("How full a %1 bowl is meant to be: its nominal %1, a fill line a "
+                        "little below the rim. Food is judged against this line; the rim "
+                        "is the hard limit. lab37 compiles it per bowl size.")
+                    .arg(qs(compiled.label)));
+            {
+                const QString key = bowl_prefs::key(compiled, "capacity_oz");
+                // Saved in fl oz, whatever unit is shown; a unit switch blocks this.
+                connect(c.capacity, &QDoubleSpinBox::valueChanged, this,
+                        [this, key](double val) {
+                            QSettings().setValue(key, units::to_oz(val));
+                            recompute();
+                        });
+                const double def_oz = compiled.capacity_oz;
+                track_spin(page, c.capacity, [def_oz] { return units::from_oz(def_oz); });
+            }
+            auto *cap_field = field(QString("Functional fill (%1)").arg(metric ? "ml" : "fl oz"),
+                                    c.capacity);
+            c.capacity_label = cap_field->findChild<QLabel *>();
+            v->addWidget(cap_field);
+
+            c.depth = size_dim("depth_mm", saved.depth_mm, compiled.depth_mm, 200,
+                               "Inside depth, floor to rim (measured: %1 mm).");
+            c.rim_d = size_dim("rim_diameter_mm", saved.rim_diameter_mm,
+                               compiled.rim_diameter_mm, 400,
+                               "Inside diameter at the rim (measured: %1 mm).");
+            c.floor_d = size_dim("floor_diameter_mm", saved.floor_diameter_mm,
+                                 compiled.floor_diameter_mm, 400,
+                                 "Inside diameter at the floor (measured: %1 mm).");
+            v->addLayout(field_row({field("Depth", c.depth), field("Rim diameter", c.rim_d),
+                                    field("Floor diameter", c.floor_d)}));
+            c.lid_rise = size_dim("lid_rise_mm", saved.lid_rise_mm, compiled.lid_rise_mm, 50,
+                                  "How far the inside of the lid rises above the rim in its "
+                                  "centre (measured: about %1 mm).");
+            c.lid_plateau_d = size_dim("lid_plateau_diameter_mm",
+                                       saved.lid_plateau_diameter_mm,
+                                       compiled.lid_plateau_diameter_mm, 400,
+                                       "Across the lid's raised centre (measured: about %1 mm).");
+            v->addLayout(field_row({field("Lid rises", c.lid_rise),
+                                    field("Over a centre of", c.lid_plateau_d)}));
+            bowl_sizes_.push_back(c);
+        }
+
         v->addWidget(section_label("Sauce cup"));
         cup_charge_ = dim("cups/charge_ml", SauceCups{}.cup_ml, 0, 250, 0, " ml");
         cup_charge_->setToolTip("Room each sauce cup takes from the food. A lidded cup "
@@ -1153,9 +1465,7 @@ QWidget *MainWindow::build_settings()
         v->addLayout(field_row({field("Height", cup_h_), field("Lid diameter", cup_d_),
                                 field("Base diameter", cup_base_d_)}));
         const std::pair<QDoubleSpinBox *, double> dims[] = {
-            {depth_, measured.depth_mm}, {bowl_top_d_, measured.top_diameter_mm},
-            {bowl_bottom_d_, measured.bottom_diameter_mm}, {headroom_, measured.lid_headroom_mm},
-            {lid_plateau_d_, measured.lid_plateau_diameter_mm}, {cup_h_, measured.cup_height_mm},
+            {cup_h_, measured.cup_height_mm},
             {cup_d_, measured.cup_diameter_mm}, {cup_base_d_, measured.cup_base_diameter_mm},
             {cup_charge_, SauceCups{}.cup_ml}};
         for (const auto &[sp, def] : dims) track_spin(page, sp, [def] { return def; });
@@ -1389,6 +1699,42 @@ QWidget *MainWindow::build_settings()
         curve_chart_->setMinimumHeight(300);
         v->addWidget(curve_chart_);
         connect(curve_filter_, &CurveFilter::changed, curve_chart_, &CurveChart::set_hidden);
+
+        measurements_page_ = page;
+        auto *tuned_head = new QHBoxLayout;
+        tuned_head->addWidget(section_label("Tuned curves"));
+        tuned_head->addStretch(1);
+        auto *paste = new QPushButton("Paste from Curve Tuner");
+        paste->setObjectName("quiet");
+        paste->setToolTip("Tune the curves in the Curve Tuner's \"Edited curves\" lines on the "
+                          "clipboard: one {\"name\", \"ml_at_1_g\", \"volume_exponent\"} per line.");
+        connect(paste, &QPushButton::clicked, this, &MainWindow::paste_tuned);
+        tuned_head->addWidget(paste);
+        auto *untune = new QPushButton("Reset all");
+        untune->setObjectName("quiet");
+        untune->setToolTip("Put every curve back to its fitted values");
+        connect(untune, &QPushButton::clicked, this, [this] {
+            store_tuned({});
+            fill_tuned_rows();
+        });
+        tuned_head->addWidget(untune);
+        v->addLayout(tuned_head);
+        v->addWidget(make_label("Change an ingredient's ml_at_1_g or volume_exponent to try a curve "
+                                "of your own: every bowl uses it in place of the fitted one until "
+                                "you reset it. Tuned curves are kept on this computer only, never "
+                                "in data/, so refits and --export-volume-fill ignore them.",
+                                "note"));
+        auto *holder = new QWidget;
+        holder->setObjectName("clear");
+        auto *hv = new QVBoxLayout(holder);
+        hv->setContentsMargins(0, 0, 0, 0);
+        v->addWidget(holder);
+        tuned_rows_ = holder;
+        track(page, holder, [this] { return !curves_.tuned().empty(); },
+              [this] {
+                  store_tuned({});
+                  fill_tuned_rows();
+              });
         v->addStretch(1);
     }
 
@@ -1423,7 +1769,6 @@ QWidget *MainWindow::build_settings()
             "bowl as whatever it is set to serve as. Pick a name any brand uses, or type "
             "one in; a name no menu carries takes typical ramp settings for its kind.",
             "Robot stations");
-        settings_resets_[page]->setVisible(false);   // nothing here has a default
 
         auto *use = new QPushButton("Build bowls with Manual Entry");
         use->setObjectName("primary");
@@ -1537,6 +1882,77 @@ QWidget *MainWindow::build_settings()
         });
         v->addWidget(floor);
         refresh_station_catalog();
+
+        // ---- Station timing: the line a bowl travels, and times where none is measured.
+        v->addWidget(section_label("Station timing"));
+        const StationLayout def;
+        v->addWidget(make_label(
+            QString("Bowl time adds up the conveyor from the first station to the last and each "
+                    "stop the bowl makes, with the line to itself. Station times are production "
+                    "medians from %1, then %2 (data/dispense_times.csv); the conveyor is %3's "
+                    "(data/station_transit.csv). The values below stand in where nothing is "
+                    "measured.")
+                .arg(qs(def.robots[0]), qs(def.robots[1]), qs(def.line_robot)),
+            "note"));
+        auto timing = [&](const char *key, double fallback, double lo, double hi, int dp,
+                          const char *suffix, const QString &tip) {
+            QDoubleSpinBox *sp = make_spin(lo, hi, dp ? 0.1 : 1, dp);
+            sp->setSuffix(suffix);
+            sp->setFixedWidth(130);
+            sp->setToolTip(tip);
+            sp->setValue(prefs.value(QString("timing/") + key, fallback).toDouble());
+            connect(sp, &QDoubleSpinBox::valueChanged, this, [this, key](double val) {
+                QSettings().setValue(QString("timing/") + key, val);
+                recompute();
+            });
+            track_spin(page, sp, [fallback] { return fallback; });
+            return sp;
+        };
+        timing_extra_pct_ = timing("extra_cup_pct", def.extra_cup_share * 100, 0, 300, 0, " %",
+                                   "Each portioner cup past the first adds this share of the "
+                                   "ingredient's median dispense time.");
+        timing_min_visits_ = timing("min_visits", def.min_visits, 1, 1000, 0, "",
+                                    "Fewer visits than this on a robot, and the next robot's time is "
+                                    "used. Below it on every robot, the most-visited is used and "
+                                    "marked.");
+        timing_first_ = timing("first_station", def.first_station, 1, 40, 0, "",
+                               "The bowl dispenser's station number");
+        timing_last_ = timing("last_station", def.last_station, 2, 40, 0, "",
+                              "The bowl mover's station number. K119: 21; K115: 23.");
+        timing_hop_ = timing("hop_s", def.hop_s, 0, 60, 1, " s",
+                             "One position to the next, for positions the line robot never measured");
+        timing_bowl_ = timing("bowl_s", def.bowl_s, 0, 120, 1, " s", "Dropping the bowl");
+        timing_align_ = timing("alignment_s", def.alignment_s, 0, 120, 1, " s", "The puck alignment check");
+        timing_lid_ = timing("lid_s", def.lid_s, 0, 120, 1, " s", "Attaching the lid");
+        timing_mover_ = timing("mover_s", def.mover_s, 0, 120, 1, " s", "Moving the bowl off the line");
+        timing_ingredient_ = timing("ingredient_s", def.ingredient_s, 0, 120, 1, " s",
+                                    "An ingredient with no measured dispense time");
+        timing_sauce_ = timing("sauce_s", def.sauce_cup_s, 0, 120, 1, " s",
+                               "A sauce with no measured dispense time");
+        timing_alignment_ = new QCheckBox("The line checks puck alignment (K115 does at station 2; "
+                                          "K119 does not)");
+        timing_alignment_->setChecked(prefs.value("timing/alignment_check", def.alignment_check).toBool());
+        connect(timing_alignment_, &QCheckBox::toggled, this, [this](bool on) {
+            QSettings().setValue("timing/alignment_check", on);
+            recompute();
+        });
+        track_check(page, timing_alignment_, def.alignment_check);
+
+        auto *tgrid = new QGridLayout;
+        tgrid->setHorizontalSpacing(space::lg);
+        tgrid->setVerticalSpacing(space::sm);
+        const std::vector<std::pair<QString, QDoubleSpinBox *>> fields = {
+            {"Extra portioner cup", timing_extra_pct_}, {"Fewest visits to trust", timing_min_visits_},
+            {"First station", timing_first_},           {"Last station", timing_last_},
+            {"Conveyor hop", timing_hop_},               {"Bowl drop", timing_bowl_},
+            {"Alignment check", timing_align_},          {"Lid", timing_lid_},
+            {"Bowl mover", timing_mover_},               {"Ingredient (no data)", timing_ingredient_},
+            {"Sauce (no data)", timing_sauce_}};
+        for (int i = 0; i < static_cast<int>(fields.size()); ++i)
+            tgrid->addWidget(field(fields[i].first, fields[i].second), i / 3, i % 3);
+        tgrid->setColumnStretch(3, 1);
+        v->addLayout(tgrid);
+        v->addWidget(timing_alignment_);
         v->addStretch(1);
     }
 
@@ -1623,6 +2039,92 @@ QWidget *MainWindow::build_settings()
         v->addWidget(step_table_);
         step_note_ = make_label("", "note");
         v->addWidget(step_note_);
+        v->addStretch(1);
+    }
+
+    // ---- Portioner cups -------------------------------------------------------
+    // After Volume per gram, so the saved page index keeps pointing where it did.
+    {
+        auto [v, page] = add_page(
+            "Portioner cups",
+            "Each station dispenses into a portioner cup under its auger before the bowl "
+            "arrives, then tips it into the bowl. A portion that fits in one cup is ready and "
+            "waiting; one that needs a second cup cannot be filled ahead, and the bowl waits "
+            "while the cup is refilled. Portions are read from each ingredient's curve "
+            "unloaded, as the food sits loose in the cup.");
+        v->parentWidget()->setMaximumWidth(1180);
+        const PortionerSettings def;
+        portioner_ml_ = make_spin(50, 5000, 1, 0);
+        portioner_ml_->setSuffix(" ml");
+        portioner_ml_->setFixedWidth(130);
+        portioner_ml_->setValue(prefs.value("portioner/capacity_ml", def.capacity_ml).toDouble());
+        portioner_ml_->setToolTip("The portioner cup's volume, to the brim");
+        portioner_pct_ = make_spin(10, 100, 1, 0);
+        portioner_pct_->setSuffix(" %");
+        portioner_pct_->setFixedWidth(130);
+        portioner_pct_->setValue(prefs.value("portioner/fill_pct", def.fill_share * 100).toDouble());
+        portioner_pct_->setToolTip("How full a cup may be before the portion is counted as needing "
+                                   "another. Portions past it are flagged in the bowl, the report and "
+                                   "the table below.");
+        portioner_usable_ = make_label("", "note");
+        auto changed = [this](const char *key) {
+            return [this, key](double val) {
+                QSettings().setValue(QString("portioner/") + key, val);
+                recompute();
+            };
+        };
+        connect(portioner_ml_, &QDoubleSpinBox::valueChanged, this, changed("capacity_ml"));
+        connect(portioner_pct_, &QDoubleSpinBox::valueChanged, this, changed("fill_pct"));
+        track_spin(page, portioner_ml_, [] { return PortionerSettings{}.capacity_ml; });
+        track_spin(page, portioner_pct_, [] { return PortionerSettings{}.fill_share * 100; });
+
+        auto csv = [this] {
+            const Menu *m = menu();
+            if (!m) return std::string();
+            const PortionerSettings ps = portioner_settings();
+            return portioner_table_csv(m->brand, portioner_table(*m, curves_, ps), ps);
+        };
+        auto *copy = new QPushButton("Copy CSV");
+        copy->setToolTip("Copy this brand's table to the clipboard, for a spreadsheet");
+        connect(copy, &QPushButton::clicked, this,
+                [csv] { QApplication::clipboard()->setText(qs(csv())); });
+        auto *save = new QPushButton("Save CSV…");
+        connect(save, &QPushButton::clicked, this, [this, csv] {
+            const Menu *m = menu();
+            if (!m) return;
+            const QString suggested = QString("%1-portioner-cups.csv")
+                                          .arg(qs(m->brand).replace(' ', '-').toLower());
+            const QString path = QFileDialog::getSaveFileName(this, "Save portioner cups",
+                                                              suggested, "CSV (*.csv)");
+            if (path.isEmpty()) return;
+            if (!write_text(ss(path), csv()))
+                QMessageBox::warning(this, "Could not save", "Could not write " + path);
+        });
+        auto *row = new QHBoxLayout;
+        row->setSpacing(space::sm);
+        row->addWidget(field("Cup capacity", portioner_ml_));
+        row->addWidget(field("Flag portions over", portioner_pct_));
+        row->addWidget(portioner_usable_, 0, Qt::AlignBottom);
+        row->addStretch(1);
+        row->addWidget(copy, 0, Qt::AlignBottom);
+        row->addWidget(save, 0, Qt::AlignBottom);
+        v->addLayout(row);
+
+        portioner_table_ = new QTableWidget(0, 9);
+        portioner_table_->setObjectName("breakdown");
+        portioner_table_->setShowGrid(false);
+        portioner_table_->verticalHeader()->setVisible(false);
+        portioner_table_->verticalHeader()->setDefaultSectionSize(32);
+        portioner_table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+        portioner_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        portioner_table_->setSelectionMode(QAbstractItemView::NoSelection);
+        portioner_table_->setFocusPolicy(Qt::NoFocus);
+        portioner_table_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        portioner_table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        portioner_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        v->addWidget(portioner_table_);
+        portioner_note_ = make_label("", "note");
+        v->addWidget(portioner_note_);
         v->addStretch(1);
     }
 
@@ -1728,6 +2230,9 @@ QWidget *MainWindow::build_results()
     verdict_sub_ = make_label("", "lead");
     vv->addWidget(verdict_head_);
     vv->addWidget(verdict_sub_);
+    verdict_portioner_ = make_label("", "lead");
+    verdict_portioner_->setVisible(false);
+    vv->addWidget(verdict_portioner_);
     v->addWidget(verdict_panel_);
 
     // ---- key numbers, a row along the foot of the verdict --------------------
@@ -1823,6 +2328,7 @@ QWidget *MainWindow::build_results()
     breakdown_->setFocusPolicy(Qt::StrongFocus);
     breakdown_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     breakdown_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    breakdown_->installEventFilter(this);
     breakdown_->setItemDelegate(new PortionDelegate(
         [this](int row, int column, double value) { on_portion_edited(row, column, value); },
         breakdown_));
@@ -1867,6 +2373,30 @@ QWidget *MainWindow::build_results()
             }
         });
     bv->addWidget(bowl_row_);
+
+    // ---- bowl time -----------------------------------------------------------
+    {
+        QVBoxLayout *tv = nullptr;
+        QFrame *time_panel = titled_panel("Bowl time, one bowl with the line to itself", tv);
+        time_head_ = make_label("", "lead");
+        tv->addWidget(time_head_);
+        time_table_ = new QTableWidget(0, 6);
+        time_table_->setObjectName("breakdown");
+        time_table_->setShowGrid(false);
+        time_table_->verticalHeader()->setVisible(false);
+        time_table_->verticalHeader()->setDefaultSectionSize(30);
+        time_table_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+        time_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        time_table_->setSelectionMode(QAbstractItemView::NoSelection);
+        time_table_->setFocusPolicy(Qt::NoFocus);
+        time_table_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        time_table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        time_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        tv->addWidget(time_table_);
+        time_note_ = make_label("", "note");
+        tv->addWidget(time_note_);
+        v->addWidget(time_panel);
+    }
 
     // ---- the ramp, pass by pass -------------------------------------------
     QVBoxLayout *cv = nullptr;
@@ -1989,21 +2519,23 @@ void MainWindow::set_units(bool metric)
 
     // The capacity box and the per-ingredient rates hold values in the displayed
     // unit, so convert what is already in them rather than reinterpreting the number.
-    const double cap_oz = units::to_oz(capacity_->value());
+    std::vector<double> cap_oz;
+    for (const BowlSizeControls &b : bowl_sizes_) cap_oz.push_back(units::to_oz(b.capacity->value()));
     units::set(want);
     unit_oz_->setChecked(!metric);
     unit_ml_->setChecked(metric);
     QSettings().setValue("units/metric", metric);
 
-    {
-        const QSignalBlocker block(capacity_);
-        capacity_->setDecimals(metric ? 0 : 1);
-        capacity_->setSingleStep(metric ? 25 : 1);
-        capacity_->setValue(units::from_oz(cap_oz));
+    for (std::size_t i = 0; i < bowl_sizes_.size(); ++i) {
+        QDoubleSpinBox *cap = bowl_sizes_[i].capacity;
+        const QSignalBlocker block(cap);
+        cap->setDecimals(metric ? 0 : 1);
+        cap->setSingleStep(metric ? 25 : 1);
+        cap->setValue(units::from_oz(cap_oz[i]));
+        if (bowl_sizes_[i].capacity_label)
+            bowl_sizes_[i].capacity_label->setText(QString("Functional fill (%1)")
+                                                       .arg(metric ? "ml" : "fl oz"));
     }
-    if (capacity_label_)
-        capacity_label_->setText(QString("Functional fill (%1)")
-                                     .arg(metric ? "ml" : "fl oz"));
     about_->setToolTip(QString(kIntroText).arg(units::suffix()));
     mark_settings();   // the capacity's default is in the new unit too
     recompute();
@@ -2434,6 +2966,7 @@ void MainWindow::on_brand_changed()
     loading_ = false;
     rebuild_ingredient_pickers();
     on_recipe_changed();
+    alert_portioner(qs(m->brand));
 }
 
 void MainWindow::on_recipe_changed()
@@ -2760,7 +3293,7 @@ SimSettings MainWindow::legacy_settings() const
 {
     SimSettings s;
     s.floor_g = floor_->value();
-    s.bowl_capacity_oz = units::to_oz(capacity_->value());
+    s.bowl_capacity_oz = bowl_size().capacity_oz;
     s.sauce.cups = sauce_cup_count();
     s.sauce.cup_ml = cup_charge_->value();
     s.geometry = geometry();
@@ -2768,6 +3301,284 @@ SimSettings MainWindow::legacy_settings() const
     s.load_transfer = load_transfer_->value();
     s.dispense = dispense();
     return s;
+}
+
+PortionerSettings MainWindow::portioner_settings() const
+{
+    PortionerSettings p;
+    if (portioner_ml_) p.capacity_ml = portioner_ml_->value();
+    if (portioner_pct_) p.fill_share = portioner_pct_->value() / 100.0;
+    return p;
+}
+
+StationLayout MainWindow::station_layout() const
+{
+    StationLayout l;
+    if (!timing_extra_pct_) return l;
+    l.extra_cup_share = timing_extra_pct_->value() / 100.0;
+    l.min_visits = static_cast<int>(timing_min_visits_->value());
+    l.first_station = static_cast<int>(timing_first_->value());
+    l.last_station = std::max(l.first_station + 1, static_cast<int>(timing_last_->value()));
+    l.hop_s = timing_hop_->value();
+    l.bowl_s = timing_bowl_->value();
+    l.alignment_s = timing_align_->value();
+    l.lid_s = timing_lid_->value();
+    l.mover_s = timing_mover_->value();
+    l.ingredient_s = timing_ingredient_->value();
+    l.sauce_cup_s = timing_sauce_->value();
+    l.alignment_check = timing_alignment_->isChecked();
+    return l;
+}
+
+BowlTime MainWindow::bowl_time_for(const Menu &m, const std::vector<BowlItem> &items,
+                                   const QStringList &sauces) const
+{
+    std::vector<std::vector<std::string>> spellings, sauce_spellings;
+    for (const BowlItem &it : items) spellings.push_back(production_names(m, it.name));
+    std::vector<std::string> sauce_names = ssl(sauces.mid(0, SauceCups::kMax));
+    for (const std::string &s : sauce_names) sauce_spellings.push_back(production_names(m, s));
+    return ideal_bowl_time(items, sauce_names, spellings, sauce_spellings, takt_, station_layout(),
+                           portioner_settings());
+}
+
+void MainWindow::show_bowl_time(const BowlTime &t)
+{
+    if (!time_table_) return;
+    const theme::Palette &pal = theme::palette();
+    const StationLayout layout = station_layout();
+    auto secs = [](double s) { return QString("%1 s").arg(s, 0, 'f', 1); };
+    time_head_->setText(QString("<b>%1</b> start to finish: %2 at the stations and %3 on the "
+                                "conveyor.")
+                            .arg(secs(t.total_s), secs(t.station_s), secs(t.transit_s)));
+    time_table_->setHorizontalHeaderLabels(
+        {"Stop", "Median", "Portioner cups", "Extra", "Time", "From"});
+    if (QTableWidgetItem *h = time_table_->horizontalHeaderItem(1))
+        h->setToolTip("The station's median time for one puck: dispense, drips, settling, the "
+                      "trolley and any retries");
+    if (QTableWidgetItem *h = time_table_->horizontalHeaderItem(3))
+        h->setToolTip(QString("%1% of the median for each portioner cup past the first")
+                          .arg(std::round(layout.extra_cup_share * 100)));
+    auto cell = [](const QString &text, bool number) {
+        auto *item = new QTableWidgetItem(text);
+        item->setTextAlignment((number ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+        return item;
+    };
+    auto short_robot = [](const std::string &robot) {
+        const QString r = qs(robot);
+        const int comma = r.lastIndexOf(',');
+        return comma >= 0 ? r.mid(comma + 1).remove(')').trimmed() : r;
+    };
+    const int rows = static_cast<int>(t.stops.size()) + 1;
+    time_table_->setRowCount(rows);
+    int defaults = 0;
+    for (int i = 0; i < static_cast<int>(t.stops.size()); ++i) {
+        const BowlTimeLine &l = t.stops[i];
+        time_table_->setItem(i, 0, cell(qs(l.label), false));
+        time_table_->setItem(i, 1, cell(secs(l.median_s), true));
+        auto *cups = cell(l.cups > 1 ? QString::number(l.cups) : QString("1"), true);
+        if (l.cups > 1) cups->setForeground(pal.over);
+        time_table_->setItem(i, 2, cups);
+        auto *extra = cell(l.extra_s > 0 ? "+" + secs(l.extra_s) : QString("—"), true);
+        if (l.extra_s > 0) extra->setForeground(pal.over);
+        time_table_->setItem(i, 3, extra);
+        auto *total = cell(secs(l.total_s), true);
+        QFont bold = total->font();
+        bold.setBold(true);
+        total->setFont(bold);
+        time_table_->setItem(i, 4, total);
+        QString from;
+        switch (l.source) {
+        case TimeSource::Measured:
+            from = QString("%1, %2 visits").arg(short_robot(l.robot)).arg(l.visits);
+            break;
+        case TimeSource::FewVisits:
+            from = QString("%1, only %2 visit%3").arg(short_robot(l.robot)).arg(l.visits)
+                       .arg(l.visits == 1 ? "" : "s");
+            break;
+        case TimeSource::Default:
+            from = "default (no data)";
+            ++defaults;
+            break;
+        }
+        auto *src = cell(from, false);
+        if (l.source != TimeSource::Measured) src->setForeground(pal.ink_soft);
+        if (!l.spelling.empty())
+            src->setToolTip(QString("Logged as \u201c%1\u201d").arg(qs(l.spelling)));
+        time_table_->setItem(i, 5, src);
+    }
+    // The conveyor as the last row.
+    const int c = rows - 1;
+    time_table_->setItem(c, 0, cell(QString("Conveyor, station %1 to %2")
+                                        .arg(layout.first_station).arg(layout.last_station),
+                                    false));
+    for (int k = 1; k < 4; ++k) time_table_->setItem(c, k, cell("", true));
+    auto *conv = cell(secs(t.transit_s), true);
+    QFont bold = conv->font();
+    bold.setBold(true);
+    conv->setFont(bold);
+    time_table_->setItem(c, 4, conv);
+    QStringList legs;
+    for (const BowlTime::Leg &g : t.legs)
+        legs << QString("%1\u2192%2 %3%4").arg(g.from).arg(g.to).arg(secs(g.s))
+                    .arg(g.measured ? "" : " (default)");
+    auto *conv_src = cell(t.positions_default == 0
+                              ? QString("%1, measured").arg(short_robot(layout.line_robot))
+                              : QString("%1; %2 position%3 default")
+                                    .arg(short_robot(layout.line_robot))
+                                    .arg(t.positions_default).arg(t.positions_default == 1 ? "" : "s"),
+                          false);
+    conv_src->setToolTip(legs.join("\n"));
+    time_table_->setItem(c, 5, conv_src);
+
+    const int header = time_table_->horizontalHeader()->sizeHint().height();
+    time_table_->setFixedHeight(header + time_table_->verticalHeader()->defaultSectionSize() * rows
+                                + 2 * time_table_->frameWidth());
+    time_note_->setText(
+        QString("Ideal: nothing waits on another bowl, so a busy line takes longer. Each extra "
+                "portioner cup adds %1% of the ingredient's median.%2 Defaults and the line are "
+                "under Settings \u2192 Robot stations.")
+            .arg(std::round(layout.extra_cup_share * 100))
+            .arg(defaults > 0 ? QString(" <span style='color:%1'>%2 stop%3 use a default time: "
+                                        "no dispense data under %4 production name.</span>")
+                                    .arg(pal.over.name()).arg(defaults)
+                                    .arg(defaults == 1 ? "" : "s")
+                                    .arg(defaults == 1 ? "its" : "their")
+                              : QString()));
+}
+
+void MainWindow::update_portioner_table()
+{
+    const Menu *m = menu();
+    if (!portioner_table_ || !m) return;
+    const PortionerSettings ps = portioner_settings();
+    const std::vector<PortionerRow> rows = portioner_table(*m, curves_, ps);
+    const QString pct = QString("%1%").arg(std::round(ps.fill_share * 100));
+    portioner_usable_->setText(QString("One cup holds <b>%1 ml</b> before a portion is flagged.")
+                                   .arg(ps.usable_ml(), 0, 'f', 0));
+
+    portioner_table_->setHorizontalHeaderLabels(
+        {"Ingredient", "Kind", "Curve", "ml per 100 g", QString("Fits at %1").arg(pct),
+         "Fits to brim", "Portion", "Max dispense", "Cups at max"});
+    const QStringList tips = {
+        "",
+        "",
+        "Where the mass-to-volume curve comes from (see Volume per gram)",
+        "Volume of 100 g, unloaded, at the menu portion",
+        QString("Grams that fill %1 ml, the most a portion may take before it is counted as "
+                "needing a second cup").arg(ps.usable_ml(), 0, 'f', 0),
+        QString("Grams that fill the whole %1 ml cup").arg(ps.capacity_ml, 0, 'f', 0),
+        "The largest menu portion, its volume and the share of one cup it fills",
+        "max_dispense_weight_g, and the share of one cup it fills. Volume Fill can top a "
+        "portion up toward it.",
+        "Portioner cups the max dispense weight would take"};
+    for (int c = 0; c < portioner_table_->columnCount(); ++c)
+        if (QTableWidgetItem *h = portioner_table_->horizontalHeaderItem(c)) h->setToolTip(tips[c]);
+
+    const theme::Palette &pal = theme::palette();
+    auto cell = [](const QString &text, bool number) {
+        auto *item = new QTableWidgetItem(text);
+        item->setTextAlignment((number ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+        return item;
+    };
+    auto check = [&](const PortionerCheck &c) {
+        if (c.grams <= 0) return cell("—", true);
+        auto *item = cell(QString("%1 g · %2%").arg(std::round(c.grams)).arg(std::round(c.share * 100)),
+                          true);
+        item->setToolTip(QString("%1 ml, %2 cup%3").arg(std::round(c.ml)).arg(c.cups)
+                             .arg(c.cups == 1 ? "" : "s"));
+        if (c.flagged()) {
+            item->setForeground(pal.over);
+            QFont bold = item->font();
+            bold.setBold(true);
+            item->setFont(bold);
+        }
+        return item;
+    };
+    int over_portion = 0, over_max = 0;
+    portioner_table_->setRowCount(static_cast<int>(rows.size()));
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        const PortionerRow &r = rows[i];
+        over_portion += r.portion_flagged();
+        over_max += r.max_flagged();
+        auto *name = cell(qs(r.ingredient), false);
+        if (r.portion_flagged() || r.max_flagged()) name->setForeground(pal.over);
+        portioner_table_->setItem(i, 0, name);
+        portioner_table_->setItem(i, 1, cell(qs(to_string(r.kind)), false));
+        auto *curve = cell(qs(curve_label(r.source)), false);
+        curve->setToolTip(qs(describe(choose_curve(r.ingredient, r.kind, curves_))));
+        if (r.source != CurveSource::Own) curve->setForeground(pal.ink_soft);
+        portioner_table_->setItem(i, 2, curve);
+        const double ml_per_100 = r.portion.grams > 0 ? r.portion.ml / r.portion.grams * 100
+                                  : r.g_to_brim > 0 ? ps.capacity_ml / r.g_to_brim * 100 : 0.0;
+        portioner_table_->setItem(i, 3, cell(QString("%1 ml").arg(ml_per_100, 0, 'f', 0), true));
+        auto *fits = cell(QString("%1 g").arg(std::round(r.g_at_threshold)), true);
+        QFont bold = fits->font();
+        bold.setBold(true);
+        fits->setFont(bold);
+        portioner_table_->setItem(i, 4, fits);
+        portioner_table_->setItem(i, 5, cell(QString("%1 g").arg(std::round(r.g_to_brim)), true));
+        portioner_table_->setItem(i, 6, check(r.portion));
+        portioner_table_->setItem(i, 7, check(r.max));
+        auto *cups = cell(r.max.grams > 0 ? QString::number(r.max.cups) : QString("—"), true);
+        if (r.max_flagged()) cups->setForeground(pal.over);
+        portioner_table_->setItem(i, 8, cups);
+    }
+    const int header = portioner_table_->horizontalHeader()->sizeHint().height();
+    portioner_table_->setFixedHeight(header + portioner_table_->verticalHeader()->defaultSectionSize()
+                                                  * static_cast<int>(rows.size())
+                                     + 2 * portioner_table_->frameWidth());
+
+    QString note = rows.empty()
+                       ? QString("%1 dispenses nothing from a station.").arg(qs(m->brand))
+                       : QString("<b>%1</b>: what one portioner cup holds of each ingredient on its "
+                                 "current curve. Estimated curves move as measurements come in. "
+                                 "Sauces go in sauce cups, not a station's portioner cup.")
+                             .arg(qs(m->brand));
+    if (over_portion > 0 || over_max > 0)
+        note += QString(" <span style='color:%1'>%2 ingredient%3 past %4 of a cup at the menu "
+                        "portion, %5 at the max dispense weight.</span>")
+                    .arg(pal.over.name()).arg(over_portion).arg(over_portion == 1 ? "" : "s")
+                    .arg(pct).arg(over_max);
+    portioner_note_->setText(note);
+}
+
+void MainWindow::alert_portioner(const QString &brand)
+{
+    if (brand.isEmpty() || portioner_alerted_.contains(brand)) return;
+    portioner_alerted_.insert(brand);
+    // After the event loop has the window up, and out of whatever brand change called it.
+    QTimer::singleShot(0, this, [this, brand] {
+        const Menu *m = nullptr;
+        for (const Menu &x : menus_)
+            if (qs(x.brand) == brand) m = &x;
+        if (!m || m->recipes.empty()) return;
+        const PortionerSettings ps = portioner_settings();
+        const BrandAudit audit = audit_brand(*m, curves_, legacy_settings(), volume_fill_settings(), ps);
+        QStringList lines;
+        for (const RecipeAudit &r : audit.rows) {
+            if (r.portioner.empty()) continue;
+            QStringList parts;
+            for (const PortionerCheck &c : r.portioner)
+                parts << QString("%1 %2 g ≈ %3 ml (%4 cups)")
+                             .arg(qs(c.ingredient)).arg(std::round(c.grams))
+                             .arg(std::round(c.ml)).arg(c.cups);
+            lines << QString("• %1: %2").arg(qs(r.recipe), parts.join(", "));
+        }
+        if (lines.isEmpty()) return;
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle("Portioner cups");
+        box.setText(QString("%1 recipe%2 in %3 dispense more than %4% of a %5 ml portioner cup "
+                            "of an ingredient, so those stations cannot fill ahead of the bowl.")
+                        .arg(lines.size()).arg(lines.size() == 1 ? "" : "s").arg(brand)
+                        .arg(std::round(ps.fill_share * 100)).arg(ps.capacity_ml, 0, 'f', 0));
+        box.setInformativeText(lines.join("\n"));
+        QPushButton *settings = box.addButton("Portioner settings…", QMessageBox::ActionRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+        if (box.clickedButton() == settings)
+            show_settings_page(static_cast<int>(settings_nav_.size()) - 1);
+    });
 }
 
 void MainWindow::update_fill_note(const SimResult &r)
@@ -2855,15 +3666,38 @@ DispenseVariation MainWindow::dispense() const
     return d;
 }
 
+void MainWindow::set_bowl_size(int index)
+{
+    const auto &sizes = compiled_bowl_sizes();
+    if (index < 0 || index >= static_cast<int>(sizes.size())) return;
+    bowl_index_ = index;
+    for (int i = 0; i < static_cast<int>(bowl_buttons_.size()); ++i)
+        bowl_buttons_[i]->setChecked(i == index);
+    QSettings().setValue(bowl_prefs::kSelectedKey, qs(sizes[index].name));
+    recompute();
+}
+
+BowlSize MainWindow::bowl_size() const
+{
+    const int i = bowl_index_;
+    if (i < 0 || i >= static_cast<int>(bowl_sizes_.size()))
+        return bowl_prefs::saved(compiled_bowl_sizes().front());
+    const BowlSizeControls &c = bowl_sizes_[i];
+    BowlSize s = c.compiled;
+    s.capacity_oz = units::to_oz(c.capacity->value());
+    s.depth_mm = c.depth->value();
+    s.rim_diameter_mm = c.rim_d->value();
+    s.floor_diameter_mm = c.floor_d->value();
+    s.lid_rise_mm = c.lid_rise->value();
+    s.lid_plateau_diameter_mm = c.lid_plateau_d->value();
+    return s;
+}
+
 BowlGeometry MainWindow::geometry() const
 {
     BowlGeometry g;
     g.enabled = heights_->isChecked();
-    g.depth_mm = depth_->value();
-    g.top_diameter_mm = bowl_top_d_->value();
-    g.bottom_diameter_mm = bowl_bottom_d_->value();
-    g.lid_headroom_mm = headroom_->value();
-    g.lid_plateau_diameter_mm = lid_plateau_d_->value();
+    bowl_size().apply_to(g);
     g.cup_height_mm = cup_h_->value();
     g.cup_diameter_mm = cup_d_->value();
     g.cup_base_diameter_mm = cup_base_d_->value();
@@ -3016,6 +3850,7 @@ void MainWindow::recompute()
     const Menu *m = menu();
     if (!m) return;
     update_step_table();
+    update_portioner_table();
 
     const bool volume = model_ == Model::VolumeFill;
     VolumeFillResult vfr;
@@ -3146,6 +3981,28 @@ void MainWindow::recompute()
     verdict_head_->setText(head);
     verdict_head_->setStyleSheet(QString("color:%1;").arg(head_colour.name()));
     verdict_sub_->setText(sub);
+    {
+        // Each station's portioner cup, at what this bowl dispenses.
+        const PortionerSettings ps = portioner_settings();
+        const std::vector<PortionerCheck> flags = portioner_flags(r.items, ps);
+        QStringList parts;
+        for (const PortionerCheck &c : flags)
+            parts << QString("<b>%1</b> %2 g ≈ %3 ml: <b>%4 cups</b> (%5% of one)")
+                         .arg(qs(c.ingredient).toHtmlEscaped()).arg(std::round(c.grams))
+                         .arg(std::round(c.ml)).arg(c.cups).arg(std::round(c.share * 100));
+        verdict_portioner_->setText(
+            QString("<span style='color:%1'>\u26a0 Over %2% of a portioner cup — %3. %4 "
+                    "cannot be filled ahead of the bowl.</span>")
+                .arg(pal.over.name()).arg(std::round(ps.fill_share * 100)).arg(parts.join("; "))
+                .arg(flags.size() == 1 ? "Its station" : "Their stations"));
+        verdict_portioner_->setToolTip(
+            QString("A portioner cup holds %1 ml; a portion over %2 ml is counted as needing "
+                    "another. Settings → Portioner cups lists what one cup holds of each "
+                    "ingredient.")
+                .arg(ps.capacity_ml, 0, 'f', 0).arg(ps.usable_ml(), 0, 'f', 0));
+        verdict_portioner_->setVisible(!flags.empty());
+        if (!flags.empty() && accent_border != pal.over) accent_border = pal.over;
+    }
     verdict_panel_->setStyleSheet(
         QString("QFrame#panel{background:%1;border:1px solid %2;border-radius:10px;}")
             .arg(accent_fill.name(), accent_border.name()));
@@ -3322,6 +4179,7 @@ void MainWindow::recompute()
     update_curve_note();
     update_settings_summary(r.fill);
     update_estimates(r.items);
+    show_bowl_time(bowl_time_for(*m, r.items, picked_sauces_));
 }
 
 void MainWindow::show_settings_page(int page)
@@ -3516,6 +4374,12 @@ void MainWindow::update_curve_note()
                     .arg(std::round(fc.batch_rel_sd * 100));
     if (!fit_message_.isEmpty())
         text += QString(" <span style='color:%1'>%2</span>").arg(theme::palette().over.name(), fit_message_.toHtmlEscaped());
+    QStringList tuned;
+    for (const auto &[name, t] : curves_.tuned())
+        if (const Fit *f = curves_.fit(name); f && f->tuned) tuned << qs(name).toHtmlEscaped();
+    if (!tuned.isEmpty())
+        text += QString(" <span style='color:%1'>Tuned by hand, in place of the fitted curve: %2.</span>")
+                    .arg(theme::palette().over.name(), tuned.join(", "));
     curve_note_->setText(text);
 }
 
@@ -3531,14 +4395,15 @@ void MainWindow::show_report()
 
     // Each recipe resolves its own floor, so the panel's floor field is deliberately
     // not carried in: the report answers what the menu does, not what is dialled up.
-    const BrandAudit audit = audit_brand(*m, curves_, legacy_settings(), volume_fill_settings());
+    const PortionerSettings ps = portioner_settings();
+    const BrandAudit audit = audit_brand(*m, curves_, legacy_settings(), volume_fill_settings(), ps);
 
-    const QString assumptions =
+    QString assumptions =
         QString("%1 bowl · %2 curves · %3 sauce cup%4 charged against capacity in both "
                 "models · volume fill within %5% of the food room, stepping down to %6% · "
                 "each recipe uses the floor its own ingredients match. Overfill odds above "
                 "the %7% limit are flagged; %8 of %9 recipes exceed it under Volume Fill.")
-            .arg(units::volume(units::to_oz(capacity_->value()), true))
+            .arg(units::volume(bowl_size().capacity_oz, true))
             .arg("robot")
             .arg(sauce_cup_count())
             .arg(sauce_cup_count() == 1 ? "" : "s")
@@ -3551,6 +4416,11 @@ void MainWindow::show_report()
                                           && r.volume.sim.fill.p_over_room > risk_pct_->value() / 100;
                                }))
             .arg(audit.rows.size());
+    assumptions += QString(" Portions over %1% of a %2 ml portioner cup (%3 ml) at Volume Fill's "
+                           "dispensed grams are flagged.")
+                       .arg(std::round(ps.fill_share * 100))
+                       .arg(ps.capacity_ml, 0, 'f', 0)
+                       .arg(ps.usable_ml(), 0, 'f', 0);
 
     ReportDialog dialog(audit, assumptions, risk_pct_->value() / 100, this);
     connect(&dialog, &ReportDialog::recipe_chosen, this,
@@ -3603,6 +4473,7 @@ QStringList MainWindow::reload_measurements()
     for (const MeasurementFile &f : measurements_.files)
         if (f.failed) problems << QString("data/measurements/%1: %2").arg(qs(f.name), qs(f.problem));
     if (curve_note_) update_curve_note();
+    if (tuned_rows_) fill_tuned_rows();
     return problems;
 }
 

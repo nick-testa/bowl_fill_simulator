@@ -12,8 +12,11 @@
 #include "core/manual_entry.hh"
 #include "core/menu_model.hh"
 #include "core/simulator.hh"
+#include "core/portioner.hh"
 #include "core/step_table.hh"
+#include "core/takt.hh"
 #include "core/sweep.hh"
+#include "core/plan_api.hh"
 #include "core/volume_fill_export.hh"
 
 #include "core/text.hh"
@@ -722,6 +725,21 @@ int main()
                     straight.cup_volume_below_mm3(20.0), M_PI * 32.5 * 32.5 * 20.0, 1e-6);
 
         expect_near("the bowl holds 1023 ml to the rim", g.rim_ml(), 1022.59, 0.01);
+        {
+            // lab37's compiled bowls: the 32 oz one is BowlGeometry's own default, and
+            // the 44 oz one is 60 mm deep under the same lid.
+            const auto &sizes = compiled_bowl_sizes();
+            expect_true("lab37 compiles a 32 oz and a 44 oz bowl",
+                   sizes.size() == 2 && sizes[0].name == "Bowl32Oz" && sizes[1].name == "Bowl44Oz");
+            BowlGeometry b32 = g, b44 = g;
+            compiled_bowl_size("Bowl32Oz").apply_to(b32);
+            compiled_bowl_size("Bowl44Oz").apply_to(b44);
+            expect_near("the 32 oz bowl is the default bowl", b32.rim_ml(), g.rim_ml(), 1e-9);
+            expect_near("the 44 oz bowl holds 1363 ml to the rim", b44.rim_ml(), 1363.45, 0.01);
+            expect_near("44 oz bowl capacity", compiled_bowl_size("Bowl44Oz").capacity_oz, 44, 0);
+            expect_true("an unknown size takes the 32 oz bowl",
+                   compiled_bowl_size("Bowl40Oz").name == "Bowl32Oz");
+        }
         expect_near("the lid's raised centre adds a 160 mm disc 5 mm deep",
                     g.volume_below_mm3(50.0) - g.volume_below_mm3(45.0),
                     M_PI * 80.0 * 80.0 * 5.0, 1e-6);
@@ -1577,6 +1595,155 @@ int main()
         expect_true("step CSV is rectangular", rectangular);
     }
 
+    std::printf("\nPortioner cups\n");
+    {
+        const double kMl = CurveSet::kMlPerFlOz;
+        PortionerSettings ps; // 698 ml, 85%
+        expect_near("usable is capacity times the threshold", ps.usable_ml(), 698 * 0.85, 1e-9);
+        expect_near("nothing takes no cup", portioner_cups(0, ps), 0, 0.01);
+        expect_near("a small portion takes one", portioner_cups(100, ps), 1, 0.01);
+        expect_near("exactly at the threshold is still one", portioner_cups(ps.usable_ml(), ps), 1, 0.01);
+        expect_near("just past it takes two", portioner_cups(ps.usable_ml() + 0.5, ps), 2, 0.01);
+        expect_near("past two cups' worth takes three", portioner_cups(2 * ps.usable_ml() + 1, ps), 3, 0.01);
+
+        // 10 ml per g, flat: 59.33 g fills the threshold.
+        BowlItem flat;
+        flat.name = "Flat";
+        flat.kind = Kind::Protein;
+        flat.flat_oz_per_100g = 1000 / kMl;
+        expect_near("a flat rate holds threshold / rate grams", grams_in_ml(flat, ps.usable_ml()), ps.usable_ml() / 10, 1e-9);
+        BowlItem curved;
+        curved.has_curve = true;
+        curved.K = 0.6;
+        curved.p = 0.9;
+        const double g = grams_in_ml(curved, ps.capacity_ml);
+        expect_near("grams_in_ml inverts the curve", curved.volume_oz(g) * kMl, ps.capacity_ml, 1e-6);
+        const PortionerCheck c = portioner_check(flat, 70, ps);
+        expect_near("a check reads the unloaded volume", c.ml, 700, 1e-6);
+        expect_near("its share is of the brim", c.share, 700 / 698.0, 1e-9);
+        expect_true("700 ml is flagged", c.flagged());
+        ps.fill_share = 1.0;
+        expect_true("a 100% threshold still flags past the brim", portioner_check(flat, 70, ps).flagged());
+        expect_true("and not at 69 g", !portioner_check(flat, 69, ps).flagged());
+
+        flat.final_g = 70;
+        BowlItem other = flat;
+        other.name = "Other";
+        other.final_g = 10;
+        const std::vector<PortionerCheck> flags = portioner_flags({flat, other}, PortionerSettings{});
+        expect_near("only the oversized item is flagged", flags.size(), 1, 0.01);
+        expect_near("most_cups is the largest", most_cups(portioner_checks({flat, other}, PortionerSettings{})), 2, 0.01);
+
+        const std::vector<PortionerRow> rows = portioner_table(*farmstand, curves, PortionerSettings{});
+        expect_near("one row per dispensed ingredient, sauces left out", rows.size(),
+                    farmstand->ingredients.size(), 0.01);
+        const std::vector<std::string> lines =
+            nonempty_lines(portioner_table_csv("Farmstand", rows, PortionerSettings{}));
+        expect_near("CSV has a header and one line per row", lines.size(), rows.size() + 1, 0.01);
+        expect_true("the header names the threshold and capacity",
+                    lines.front().find(",g_at_85_pct,g_to_brim_698_ml,") != std::string::npos);
+        bool rectangular = true;
+        for (const std::string &line : lines)
+            if (csv_fields(line) != csv_fields(lines.front())) rectangular = false;
+        expect_true("portioner CSV is rectangular", rectangular);
+
+        // A recipe with an oversized protein is flagged, counted and ranked above a clean one.
+        const BrandAudit a = audit_brand(*farmstand, curves, SimSettings{}, VolumeFillSettings{},
+                                         PortionerSettings{.capacity_ml = 50, .fill_share = 0.85});
+        expect_true("a tiny cup flags the brand's recipes", a.portioner_flagged > 0);
+        bool ranked = true;
+        for (const RecipeAudit &r : a.rows)
+            if (!r.portioner.empty() && r.severity() < 2) ranked = false;
+        expect_true("a flagged recipe ranks at least 2", ranked);
+        const std::string csv = a.to_csv();
+        expect_true("the audit CSV carries the portioner columns",
+                    nonempty_lines(csv).front().ends_with(",portioner_cups,portioner_flagged,portioner_at_max"));
+        bool audit_rect = true;
+        for (const std::string &line : nonempty_lines(csv))
+            if (csv_fields(line) != csv_fields(nonempty_lines(csv).front())) audit_rect = false;
+        expect_true("the audit CSV stays rectangular", audit_rect);
+    }
+
+    std::printf("\nBowl time, one bowl with the line to itself\n");
+    {
+        const fs::path dir = fs::temp_directory_path() / "bowlfill-verify-takt";
+        fs::create_directories(dir);
+        {
+            std::ofstream(dir / "dispense.csv")
+                << "# test\nrobot,station_id,ingredient_name,visits,dwell_p50_s\n"
+                   "\"A, K119\",1,Bowl,100,1.5\n"
+                   "\"A, K119\",3,Rice v2,30,12\n"
+                   "\"B, K115\",4,Rice v2,900,10\n"
+                   "\"A, K119\",5,Chicken,3,20\n"
+                   "\"B, K115\",6,Chicken,500,15\n"
+                   "\"B, K115\",7,Beans,4,9\n"
+                   "\"B, K115\",20,Salsa portion,80,15.4\n"
+                   "\"A, K119\",20,Lid,100,10\n"
+                   "\"A, K119\",21,Bowl mover,100,12\n";
+            std::ofstream(dir / "transit.csv")
+                << "robot,station_id,next_station,legs,transit_p5_s,transit_p50_s\n"
+                   "\"A, K119\",1,2,50,2,3\n"
+                   "\"A, K119\",2,5,40,6,9\n"
+                   "\"A, K119\",2,3,2,1,1\n"   // too few legs
+                   "\"B, K115\",5,6,99,1,1\n"; // the other robot's line
+            std::ofstream(dir / "aliases.csv") << "menu_name,dispense_name\nSalsa,Salsa portion\n";
+        }
+        TaktData data;
+        std::string why;
+        expect_true("dispense times load", data.load_dispense_csv((dir / "dispense.csv").string(), &why));
+        expect_true("transit loads", data.load_transit_csv((dir / "transit.csv").string(), &why));
+        expect_true("aliases load", data.load_aliases_csv((dir / "aliases.csv").string(), &why));
+        expect_true("a missing alias file is fine", TaktData{}.load_aliases_csv((dir / "none.csv").string(), &why));
+        expect_eq("quoted robot names keep their comma", data.dispense().front().robot, "A, K119");
+
+        StationLayout layout;
+        layout.robots = {"A, K119", "B, K115"};
+        layout.line_robot = "A, K119";
+        layout.min_visits = 20;
+        layout.first_station = 1;
+        layout.last_station = 8;
+        layout.hop_s = 2.5;
+        expect_near("the preferred robot wins with enough visits", data.best({"Rice v2"}, layout.robots, 20)->p50_s, 12, 1e-9);
+        expect_near("too few there, the next robot", data.best({"Chicken"}, layout.robots, 20)->p50_s, 15, 1e-9);
+        expect_near("too few everywhere, the most visited", data.best({"Beans"}, layout.robots, 20)->visits, 4, 0.01);
+        expect_true("an alias finds the logged spelling", data.best({"Salsa"}, layout.robots, 20).has_value());
+        expect_true("an unknown name has no time", !data.best({"Nope"}, layout.robots, 20));
+
+        BowlItem rice, chicken, mystery;
+        rice.name = "Rice";
+        rice.kind = Kind::Base;
+        rice.final_g = 200;
+        rice.flat_oz_per_100g = 4;
+        chicken = rice;
+        chicken.name = "Chicken";
+        chicken.kind = Kind::Protein;
+        chicken.flat_oz_per_100g = 100; // 200 g: ~5900 ml, nine cups at 85% of 698 ml
+        mystery = rice;
+        mystery.name = "Mystery";
+        const PortionerSettings ps;
+        const BowlTime t = ideal_bowl_time({rice, chicken, mystery}, {"Salsa"},
+                                           {{"Rice v2"}, {"Chicken"}, {}}, {{"Salsa"}}, data, layout, ps);
+        expect_near("stops: bowl, three ingredients, a sauce, lid, mover", t.stops.size(), 7, 0.01);
+        const int chicken_cups = portioner_check(chicken, 200, ps).cups;
+        expect_true("the big chicken portion takes several cups", chicken_cups > 2);
+        expect_near("each extra cup adds half the median", t.stops[2].extra_s, 15 * 0.5 * (chicken_cups - 1), 1e-9);
+        expect_eq("an unmeasured ingredient takes the default", to_string(t.stops[3].source), "default");
+        expect_near("its default time", t.stops[3].total_s, layout.ingredient_s, 1e-9);
+        expect_near("the sauce is measured under its alias", t.stops[4].total_s, 15.4, 1e-9);
+        // 1->2 measured 2 s, 2->5 measured 6 s (2->3 has too few legs), 5..8 three default hops;
+        // K115's 5->6 is another line.
+        expect_near("conveyor: measured legs, then default hops", t.transit_s, 2 + 6 + 3 * 2.5, 1e-9);
+        expect_near("positions measured", t.positions_measured, 4, 0.01);
+        expect_near("positions defaulted", t.positions_default, 3, 0.01);
+        double stations = 0;
+        for (const BowlTimeLine &l : t.stops) stations += l.total_s;
+        expect_near("the total is stations plus conveyor", t.total_s, stations + t.transit_s, 1e-9);
+        layout.alignment_check = true;
+        expect_near("an alignment check adds a stop",
+                    ideal_bowl_time({rice}, {}, {{"Rice v2"}}, {}, data, layout, ps).stops.size(), 5, 0.01);
+        fs::remove_all(dir);
+    }
+
     std::printf("\nVolume Fill: dispensed on the 5 g grid, as lab37 rounds\n");
     {
         // 1 oz per 25 g, so 800 g is a 32 oz food room.
@@ -1858,6 +2025,35 @@ int main()
         expect_true("a group with nothing measured falls to the flat rate",
                     choose_curve("Pico de Gallo", Kind::Topping, c).source == CurveSource::Flat);
 
+        // Tuned by hand: in place of the fitted curve, any case, keeping its range and scatter.
+        c.set_tuned({{"WHITE RICE", {2.0 / kOz, 0.95}}, {"Pico de Gallo", {1.0 / kOz, 1.0}}});
+        const Fit *tuned = c.fit("white rice");
+        expect_true("a tuned curve takes the fitted one's place",
+                    tuned && tuned->tuned && std::fabs(tuned->K - 2.0 / kOz) < 1e-12 && tuned->p == 0.95);
+        expect_true("it keeps the fitted curve's range and scatter",
+                    tuned && tuned->lo_g == 60 && tuned->hi_g == 180 && tuned->new_batch_rel_sd == 0.20);
+        expect_true("the fitted curve is still there underneath",
+                    c.untuned_fit("white rice") && !c.untuned_fit("white rice")->tuned
+                        && std::fabs(c.untuned_fit("white rice")->K - 1.75 / kOz) < 1e-12);
+        expect_true("with no curve of its own or of its group, an ingredient is not tuned",
+                    !c.fit("Pico de Gallo"));
+        expect_true("tuning leaves the fit input alone", fit_status(c).state == FitState::Current);
+
+        // Unmeasured, it is tuned on its group's typical curve, keeping the group's scatter.
+        c.set_tuned({{"Brown Rice and Lentils", {1.2 / kOz, 1.1}}});
+        const CurveChoice tuned_lentils = choose_curve("Brown Rice and Lentils", Kind::Base, c);
+        expect_true("an unmeasured ingredient can be tuned",
+                    c.fit("Brown Rice and Lentils") && c.fit("Brown Rice and Lentils")->tuned
+                        && std::fabs(tuned_lentils.K - 1.2 / kOz) < 1e-12 && tuned_lentils.p == 1.1);
+        expect_true("it keeps the group curve's spread", std::fabs(tuned_lentils.rel_sd - 0.30) < 1e-12);
+        expect_true("its tuning base is the group's typical curve",
+                    c.tuning_base("Brown Rice and Lentils") && !c.untuned_fit("Brown Rice and Lentils")
+                        && std::fabs(c.tuning_base("Brown Rice and Lentils")->K - 1.6 / kOz) < 1e-12);
+        expect_true("the group's own curve is untouched",
+                    std::fabs(choose_curve("Jasmine Rice", Kind::Base, c).K - 1.6 / kOz) < 1e-12);
+        c.set_tuned({});
+        expect_true("an empty map untunes", c.fit("white rice") && !c.fit("white rice")->tuned);
+
         // New measurements after the fit: still fitted where covered, flagged, and the
         // new ingredient uses least squares until refitted.
         for (double g : {40.0, 80.0}) c.add({"Mexican Slaw", g, 3.0 * g / kOz, "day2.csv"});
@@ -1903,6 +2099,98 @@ int main()
             expect_near(std::format("{} audits every recipe", m.brand), a.rows.size(), m.recipes.size(), 0.01);
         }
 
+        // Portioner cups on the real curves: a normal chicken portion prefills, a doubled-up
+        // one does not.
+        {
+            const PortionerSettings ps;
+            const Menu *chicken_menu = nullptr;
+            const Ingredient *chicken = nullptr;
+            for (const Menu &m : current.menus)
+                for (const std::string &n : m.names_of(Kind::Protein))
+                    if (!chicken && to_lower(n).find("chicken") != std::string::npos) {
+                        chicken_menu = &m;
+                        chicken = m.find(n);
+                    }
+            expect_true("an active menu has a chicken", chicken != nullptr);
+            if (chicken) {
+                const BowlItem it = make_item(*chicken, curves);
+                const PortionerCheck small = portioner_check(it, 200, ps), big = portioner_check(it, 450, ps);
+                std::printf("  note %s: 200 g = %.0f ml, 450 g = %.0f ml\n", chicken->name.c_str(), small.ml, big.ml);
+                expect_near("200 g of chicken fits one portioner cup", small.cups, 1, 0.01);
+                const double fits = grams_in_ml(it, ps.usable_ml());
+                std::printf("  note one cup holds %.0f g of it at 85%%\n", fits);
+                expect_true("just under what one cup holds prefills", !portioner_check(it, fits - 5, ps).flagged());
+                expect_true("just over it takes a second cup", portioner_check(it, fits + 5, ps).flagged());
+                expect_true("450 g takes more room than 200 g", big.ml > small.ml);
+                const std::vector<PortionerRow> rows = portioner_table(*chicken_menu, curves, ps);
+                expect_near("the capacity table has a row per dispensed ingredient", rows.size(),
+                            chicken_menu->ingredients.size(), 0.01);
+            }
+            for (const Menu &m : current.menus) {
+                const BrandAudit a = audit_brand(m, curves, ls, VolumeFillSettings{}, ps);
+                int flagged = 0;
+                for (const RecipeAudit &r : a.rows) {
+                    flagged += !r.portioner.empty();
+                    for (const PortionerCheck &c : r.portioner)
+                        std::printf("  note %s / %s: %s\n", m.brand.c_str(), r.recipe.c_str(),
+                                    portioner_summary({c}).c_str());
+                }
+                expect_near(std::format("{} counts the recipes it flags", m.brand), a.portioner_flagged, flagged, 0.01);
+            }
+        }
+
+        // Station times: which of the active menus' ingredients and sauces have a measured
+        // dwell under one of their production spellings.
+        {
+            TaktData takt;
+            std::string why_takt;
+            expect_true("the dispense times load", takt.load_dispense_csv(assets + "/data/dispense_times.csv", &why_takt));
+            expect_true("the station transit loads", takt.load_transit_csv(assets + "/data/station_transit.csv", &why_takt));
+            const StationLayout layout;
+            std::vector<std::string> unmatched;
+            for (const Menu &m : current.menus) {
+                std::vector<std::string> names;
+                for (Kind k : {Kind::Base, Kind::Protein, Kind::Topping})
+                    for (const std::string &n : m.names_of(k)) names.push_back(n);
+                for (const std::string &n : m.sauces) names.push_back(n);
+                for (const std::string &n : names) {
+                    const std::vector<std::string> spellings = production_names(m, n);
+                    if (!takt.best(spellings, layout.robots, 1))
+                        unmatched.push_back(std::format("{} / {} [{}]", m.brand, n, join(spellings, " | ")));
+                }
+            }
+            for (const std::string &u : unmatched) std::printf("  unmatched %s\n", u.c_str());
+            std::vector<std::string> unused;
+            for (const DispenseTime &d : takt.dispense()) {
+                bool used = d.ingredient == "Bowl" || d.ingredient == "Lid" || d.ingredient == "Bowl mover"
+                            || d.ingredient == "Alignment check";
+                for (const Menu &m : current.menus)
+                    for (const MenuName &mn : m.names)
+                        if (iequals(mn.raw, d.ingredient)) used = true;
+                if (!used) append_unique(unused, d.ingredient);
+            }
+            for (const std::string &u : unused) std::printf("  unused %s\n", u.c_str());
+
+            // K119's conveyor, bowl dispenser to bowl mover, from its own measured legs.
+            const BowlTime empty = ideal_bowl_time({}, {}, {}, {}, takt, layout, PortionerSettings{});
+            std::printf("  note K119 conveyor 1 -> 21: %.1f s over %zu legs, %d positions default\n",
+                        empty.transit_s, empty.legs.size(), empty.positions_default);
+            expect_true("K119's conveyor is measured end to end", empty.positions_default == 0);
+            expect_true("and takes a plausible time", empty.transit_s > 20 && empty.transit_s < 90);
+            for (const Menu &m : current.menus) {
+                const BrandAudit a = audit_brand(m, curves, ls);
+                for (const RecipeAudit &r : a.rows) {
+                    if (!r.complete_bowl || r.volume.sim.items.empty()) continue;
+                    std::vector<std::vector<std::string>> sp;
+                    for (const BowlItem &it : r.volume.sim.items) sp.push_back(production_names(m, it.name));
+                    const BowlTime t = ideal_bowl_time(r.volume.sim.items, {}, sp, {}, takt, layout, PortionerSettings{});
+                    std::printf("  note %s / %s: %.0f s (%.0f stations, %.0f conveyor)\n", m.brand.c_str(),
+                                r.recipe.c_str(), t.total_s, t.station_s, t.transit_s);
+                    break;
+                }
+            }
+        }
+
         // What lab37's compiled curves are generated from: every active brand found, and
         // a usable curve or a cup for everything the menus dispense.
         const VolumeFillExport ex = export_volume_fill(current.menus, curves, SimSettings{}, VolumeFillSettings{}, active);
@@ -1913,6 +2201,52 @@ int main()
             if (row.kind != "Sauce" && !(row.ml_at_1_g > 0 && row.volume_exponent > 0)) unusable.push_back(row.ingredient_name);
         expect_eq("every dispensed ingredient has a usable curve", join(unusable, ", "), "");
         for (const std::string &c : ex.conflicts) std::printf("  note %s\n", c.c_str());
+    }
+
+    std::printf("\nVolume Fill API: JSON in, dispense targets out\n");
+    {
+        // The overfull bowl above (500 g base, 150 g protein, 200 g topping, 1 oz per 25 g),
+        // sent as JSON: the API must give the same targets as volume_fill() itself.
+        PlanContext ctx;
+        ctx.defaults.bowl_sizes = compiled_bowl_sizes();
+        ctx.defaults.bowl_size = "Bowl32Oz";
+        ctx.defaults.settings.geometry.enabled = false;
+        ctx.defaults.volume_fill = VolumeFillSettings{};
+        const double rate = CurveSet::kMlPerFlOz / 25.0;   // 1 oz per 25 g, in ml per g
+        const std::string bowl = std::format(
+            R"({{"sauce_cups": 0, "fit_share": 1, "min_share": 0.7, "ingredients": [
+                {{"name": "Rice", "kind": "base", "grams": 500, "step_g": 5, "max_g": 600, "ml_at_1_g": {0}}},
+                {{"name": "Beef", "kind": "protein", "grams": 150, "step_g": 0.5, "max_g": 160, "ml_at_1_g": {0}}},
+                {{"name": "Slaw", "kind": "Toppings", "grams": 200, "step_g": 5, "max_g": 250, "ml_at_1_g": {0}}},
+                {{"name": "Crema", "kind": "sauce"}}]}})",
+            rate);
+        const PlanReply one = plan_volume_fill_json(bowl, ctx);
+        expect_true("a bowl is planned", one.ok);
+        expect_true("stepped down, as volume_fill() does",
+                    one.body.find(R"("status": "SteppedDown")") != std::string::npos);
+        expect_true("the base comes down to 475 g", one.body.find(R"("target_g": 475.0)") != std::string::npos);
+        expect_true("the protein keeps its 150 g", one.body.find(R"("target_g": 150.0)") != std::string::npos);
+        expect_true("sauce_cups overrides the sauces listed",
+                    one.body.find(R"("sauce_cups": 0)") != std::string::npos);
+        expect_true("an unknown ingredient is warned about",
+                    one.body.find("is not on any loaded menu") != std::string::npos);
+        const PlanReply two = plan_volume_fill_json("[" + bowl + "," + bowl + "]", ctx);
+        expect_true("an array of bowls is answered as an array", two.ok && two.body.front() == '[');
+
+        auto refused = [&](const char *what, const std::string &request, const char *why) {
+            const PlanReply r = plan_volume_fill_json(request, ctx);
+            expect_true(what, !r.ok && r.body.find(why) != std::string::npos);
+        };
+        refused("bad JSON is refused", "{", "not valid JSON");
+        refused("a bowl needs ingredients", "{}", "ingredients must be a non-empty array");
+        refused("an unknown bowl size is refused",
+                R"({"bowl_size": "Bowl40Oz", "ingredients": [{"name": "a", "grams": 1}]})", "Bowl32Oz, Bowl44Oz");
+        refused("grams are required", R"({"ingredients": [{"name": "a"}]})", "grams is required");
+        refused("a share out of range is refused",
+                R"({"min_share": 2, "ingredients": [{"name": "a", "grams": 1}]})", "min_share is 2");
+        refused("a kind must be one lab37 knows",
+                R"({"ingredients": [{"name": "a", "grams": 1, "kind": "dessert"}]})", "is not base");
+        refused("the error says which bowl", "[" + bowl + R"(, {"ingredients": []}])", "bowl 1:");
     }
 
     std::printf("\n%d checks, %d failures\n", checks, failures);

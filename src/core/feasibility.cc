@@ -161,6 +161,14 @@ int RecipeAudit::severity() const
     {
         return 0;
     }
+    // A portion needing a second portioner cup still makes the bowl, only slower: worse
+    // than a clean bowl, not as bad as one that overflows or never fills.
+    const int portioner_severity = portioner.empty() ? 0 : 2;
+    return std::max(portioner_severity, legacy_severity());
+}
+
+int RecipeAudit::legacy_severity() const
+{
     switch (legacy.verdict)
     {
     case Verdict::OverAtStart:
@@ -220,6 +228,16 @@ std::string BrandAudit::headline() const
         head += volume_over > 0 ? std::format("Volume fill leaves {} over even stepped down. ", volume_over)
                                 : std::string("Volume fill brings every overfill back inside the bowl. ");
     }
+    if (portioner_flagged > 0)
+    {
+        head += std::format("{} recipe{} dispense{} more than one portioner cup of an ingredient, so "
+                            "{} station{} cannot fill ahead of the bowl. ",
+                            portioner_flagged,
+                            portioner_flagged == 1 ? "" : "s",
+                            portioner_flagged == 1 ? "s" : "",
+                            portioner_flagged == 1 ? "its" : "their",
+                            portioner_flagged == 1 ? "" : "s");
+    }
     if (partial > 0)
     {
         head += std::format("{} template{} pin only a protein or two, so {} judged as a "
@@ -255,7 +273,9 @@ std::string BrandAudit::to_csv() const
                       "legacy_p_over_room,legacy_p_over_rim,legacy_p10_ml,legacy_median_ml,legacy_p90_ml,"
                       // Volume Fill, likewise appended.
                       "volume_status,volume_final_oz,volume_fill_pct,volume_passes,volume_detail,"
-                      "volume_p_over_room,volume_p_over_rim,volume_p10_ml,volume_median_ml,volume_p90_ml\n";
+                      "volume_p_over_room,volume_p_over_rim,volume_p10_ml,volume_median_ml,volume_p90_ml,"
+                      // Portioner cups, at Volume Fill's dispensed grams; likewise appended.
+                      "portioner_cups,portioner_flagged,portioner_at_max\n";
     for (const RecipeAudit &r : rows)
     {
         const double cap = r.legacy.settings.bowl_capacity_oz;
@@ -285,7 +305,11 @@ std::string BrandAudit::to_csv() const
                            vf && cap > 0 ? fixed((vf_oz + vf_sauce) / cap * 100, 0) : "n/a",
                            vf ? std::to_string(r.volume.passes_up - r.volume.passes_down) : "n/a",
                            csv_escape(r.volume_summary())) +
-               fill_csv(vf ? r.volume.sim.fill : FillUncertainty{}) + '\n';
+               fill_csv(vf ? r.volume.sim.fill : FillUncertainty{});
+        out += std::format(",{},{},{}\n",
+                           vf ? std::to_string(r.portioner_cups) : "n/a",
+                           csv_escape(portioner_summary(r.portioner)),
+                           csv_escape(portioner_summary(r.portioner_at_max)));
     }
     return out;
 }
@@ -293,7 +317,8 @@ std::string BrandAudit::to_csv() const
 BrandAudit audit_brand(const Menu &menu,
                        const CurveSet &curves,
                        const SimSettings &legacy_settings,
-                       const VolumeFillSettings &volume_settings)
+                       const VolumeFillSettings &volume_settings,
+                       const PortionerSettings &portioner)
 {
     BrandAudit audit;
     audit.brand = menu.brand;
@@ -337,6 +362,31 @@ BrandAudit audit_brand(const Menu &menu,
         }
 
         row.volume = volume_fill(items, ls, volume_settings);
+
+        // Each station's portioner cup, at what Volume Fill dispenses.
+        if (!recipe.customer_built && !row.volume.sim.frames.empty())
+        {
+            const std::vector<PortionerCheck> checks = portioner_checks(row.volume.sim.items, portioner);
+            row.portioner_cups = most_cups(checks);
+            for (size_t i = 0; i < checks.size(); ++i)
+            {
+                if (checks[i].flagged())
+                {
+                    row.portioner.push_back(checks[i]);
+                    continue;
+                }
+                const BowlItem &it = row.volume.sim.items[i];
+                const PortionerCheck at_max = portioner_check(it, it.max_g, portioner);
+                if (it.max_g > it.final_g && at_max.flagged())
+                {
+                    row.portioner_at_max.push_back(at_max);
+                }
+            }
+            if (!row.portioner.empty())
+            {
+                ++audit.portioner_flagged;
+            }
+        }
 
         if (recipe.customer_built)
         {

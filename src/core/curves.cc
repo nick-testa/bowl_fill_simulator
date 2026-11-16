@@ -442,6 +442,27 @@ void CurveSet::refit()
         fits_[ingredient] = fit_power_law(pts, space_);
     }
 
+    // R^2 of a curve that was not fitted on this ingredient's points alone.
+    auto set_r2 = [&](Fit &f, const std::string &name) {
+        auto b = buckets.find(display_.count(to_lower(name)) ? display_.at(to_lower(name)) : name);
+        if (b == buckets.end() || b->second.size() <= 1)
+        {
+            return;
+        }
+        double mean = 0, ss_tot = 0, ss_res = 0;
+        for (const Observation *o : b->second)
+        {
+            mean += o->ounces;
+        }
+        mean /= b->second.size();
+        for (const Observation *o : b->second)
+        {
+            ss_tot += (o->ounces - mean) * (o->ounces - mean);
+            ss_res += (o->ounces - f.volume_oz(o->grams)) * (o->ounces - f.volume_oz(o->grams));
+        }
+        f.r2 = ss_tot > 0 ? 1.0 - ss_res / ss_tot : 0.0;
+    };
+
     // Fitted curves, with R^2 and the measured range read off this ingredient's points.
     fitted_fits_.clear();
     group_fits_.clear();
@@ -461,22 +482,7 @@ void CurveSet::refit()
     for (const FittedCurve &c : fitted_.ingredients)
     {
         Fit f = as_fit(c);
-        if (auto b = buckets.find(display_.count(to_lower(c.name)) ? display_.at(to_lower(c.name)) : c.name);
-            b != buckets.end() && b->second.size() > 1)
-        {
-            double mean = 0, ss_tot = 0, ss_res = 0;
-            for (const Observation *o : b->second)
-            {
-                mean += o->ounces;
-            }
-            mean /= b->second.size();
-            for (const Observation *o : b->second)
-            {
-                ss_tot += (o->ounces - mean) * (o->ounces - mean);
-                ss_res += (o->ounces - f.volume_oz(o->grams)) * (o->ounces - f.volume_oz(o->grams));
-            }
-            f.r2 = ss_tot > 0 ? 1.0 - ss_res / ss_tot : 0.0;
-        }
+        set_r2(f, c.name);
         fitted_fits_[to_lower(c.name)] = f;
     }
     for (const FittedCurve &c : fitted_.groups)
@@ -486,6 +492,31 @@ void CurveSet::refit()
             group_fits_[to_lower(c.name)] = as_fit(c);
         }
     }
+
+    // Tuned curves keep the curve's range and scatter; only its shape is the user's. An
+    // unmeasured ingredient keeps its group's.
+    tuned_fits_.clear();
+    for (const auto &[name, t] : tuned_)
+    {
+        const Fit *base = tuning_base(name);
+        if (!base || !(t.K > 0) || !(t.p > 0))
+        {
+            continue;
+        }
+        Fit f = *base;
+        f.K = t.K;
+        f.p = t.p;
+        f.tuned = true;
+        f.r2 = 0.0;
+        set_r2(f, name);
+        tuned_fits_[to_lower(name)] = f;
+    }
+}
+
+void CurveSet::set_tuned(std::map<std::string, TunedCurve> tuned)
+{
+    tuned_ = std::move(tuned);
+    refit();
 }
 
 void CurveSet::set_fitted(FittedCurves fitted)
@@ -536,6 +567,15 @@ void CurveSet::reset_to_builtin(const std::string &builtin_csv_path)
 
 const Fit *CurveSet::fit(const std::string &ingredient) const
 {
+    if (auto t = tuned_fits_.find(to_lower(ingredient)); t != tuned_fits_.end())
+    {
+        return &t->second;
+    }
+    return untuned_fit(ingredient);
+}
+
+const Fit *CurveSet::untuned_fit(const std::string &ingredient) const
+{
     if (auto f = fitted_fits_.find(to_lower(ingredient)); f != fitted_fits_.end() && f->second.valid)
     {
         return &f->second;
@@ -551,6 +591,15 @@ const Fit *CurveSet::fit(const std::string &ingredient) const
         return nullptr;
     }
     return &i->second;
+}
+
+const Fit *CurveSet::tuning_base(const std::string &ingredient) const
+{
+    if (const Fit *own = untuned_fit(ingredient))
+    {
+        return own;
+    }
+    return group_fit(group_of(ingredient));
 }
 
 std::vector<std::string> CurveSet::ingredients() const

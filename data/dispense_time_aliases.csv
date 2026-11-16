@@ -1,0 +1,4 @@
+# Menu production spellings the robots log under another name in data/dispense_times.csv.
+# menu_name is the spelling in the menu (as the Volume per gram table's Catalog names show
+# it); dispense_name is the ingredient_name in the dispense data. One row per pair.
+menu_name,dispense_name

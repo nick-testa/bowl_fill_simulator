@@ -89,11 +89,15 @@ ReportDialog::ReportDialog(const BrandAudit &audit, const QString &assumptions,
     v->addWidget(note);
 
     table_ = new QTableWidget(this);
-    table_->setColumnCount(9);
+    table_->setColumnCount(10);
     table_->setHorizontalHeaderLabels(
         {"Recipe", "Kind", "Pins", "As written (g)",
          QString("As written (%1)").arg(units::suffix()), "Legacy portioning", "Legacy P(over)",
-         "Volume fill", "Volume P(over)"});
+         "Volume fill", "Volume P(over)", "Portioner cups"});
+    if (QTableWidgetItem *h = table_->horizontalHeaderItem(9))
+        h->setToolTip("The most portioner cups any one ingredient takes at Volume Fill's "
+                      "dispensed grams. More than one means its station cannot fill ahead of "
+                      "the bowl.");
     if (QTableWidgetItem *h = table_->horizontalHeaderItem(6))
         h->setToolTip("Chance a real bowl overfills the food room (the bowl less cups and "
                       "chunk clearance), from ingredient scatter, curve uncertainty and "
@@ -199,6 +203,25 @@ void ReportDialog::populate()
         table_->setItem(i, 6, odds(r.legacy.fill));
         table_->setItem(i, 7, cell(volume_tag(r), fg));
         table_->setItem(i, 8, odds(r.volume.sim.fill));
+        {
+            QString text = "\u2014";
+            QColor colour = fg;
+            if (!r.customer_built && r.portioner_cups > 0) {
+                if (!r.portioner.empty()) {
+                    QStringList names;
+                    for (const PortionerCheck &c : r.portioner) names << qs(c.ingredient);
+                    text = QString("%1: %2").arg(r.portioner_cups).arg(names.join(", "));
+                    colour = theme::palette().over;
+                } else {
+                    text = r.portioner_at_max.empty() ? "1" : "1 (2+ at max)";
+                }
+            }
+            QTableWidgetItem *c = cell(text, colour);
+            if (!r.portioner.empty()) c->setToolTip(qs(portioner_summary(r.portioner)));
+            else if (!r.portioner_at_max.empty())
+                c->setToolTip("At max dispense: " + qs(portioner_summary(r.portioner_at_max)));
+            table_->setItem(i, 9, c);
+        }
         for (int c = 0; c < table_->columnCount(); ++c) table_->item(i, c)->setFont(row_font);
     }
     table_->resizeColumnsToContents();
@@ -221,6 +244,14 @@ void ReportDialog::show_detail(int row)
     if (!r.customer_built)
         html += QString("<span style='color:%1'>Volume fill — %2</span>")
                     .arg(pal.ink_soft.name(), qs(r.volume_summary()).toHtmlEscaped());
+    if (!r.portioner.empty())
+        html += QString("<br><span style='color:%1'>\u26a0 Portioner cups — %2. Not filled ahead "
+                        "of the bowl.</span>")
+                    .arg(pal.over.name(), qs(portioner_summary(r.portioner)).toHtmlEscaped());
+    if (!r.portioner_at_max.empty())
+        html += QString("<br><span style='color:%1'>At its max dispense weight, a ramp could "
+                        "take %2 past one portioner cup.</span>")
+                    .arg(pal.ink_soft.name(), qs(portioner_summary(r.portioner_at_max)).toHtmlEscaped());
     if (!r.customer_built && !r.complete_bowl)
         html += QString("<br><span style='color:%1'>Pins only %2 ingredient%3, so this is "
                         "a modifier rather than a finished bowl.</span>")

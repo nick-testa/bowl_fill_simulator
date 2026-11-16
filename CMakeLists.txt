@@ -22,7 +22,7 @@ if(BOWLFILL_PREFER_SYSTEM_QT AND NOT Qt6_DIR AND NOT DEFINED CACHE{CMAKE_PREFIX_
   list(PREPEND CMAKE_PREFIX_PATH /usr /usr/local)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 qt_standard_project_setup()
 
 get_target_property(_qt_core_lib Qt6::Core LOCATION)
@@ -63,7 +63,10 @@ add_library(bowlfill_core STATIC
   src/core/feasibility.cc
   src/core/sweep.cc
   src/core/step_table.cc
+  src/core/portioner.cc
+  src/core/takt.cc
   src/core/volume_fill_export.cc
+  src/core/plan_api.cc
   src/core/bowl_data.cc
   src/core/measurements.cc
 )
@@ -87,8 +90,14 @@ qt_add_executable(bowl-fill-simulator
   src/ui/theme.cc
   src/ui/units.cc
   src/ui/manual_entry_settings.cc
+  src/ui/plan_server.cc
 )
-target_link_libraries(bowl-fill-simulator PRIVATE bowlfill_core Qt6::Widgets)
+target_link_libraries(bowl-fill-simulator PRIVATE bowlfill_core Qt6::Widgets Qt6::Network)
+# The Crystal Bowl icon, built in so the window and header never depend on the asset dir.
+qt_add_resources(bowl-fill-simulator "icon"
+  PREFIX "/"
+  FILES better_crystal_bowl.png
+)
 target_compile_options(bowl-fill-simulator PRIVATE -Wall -Wextra)
 
 # Where menus/, data/ and photos/ live. Overridable so an installed copy can point

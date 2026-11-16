@@ -7,6 +7,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bowlfill
@@ -205,6 +206,34 @@ struct BowlGeometry
     static constexpr double kPlaceholderMoundSlope = 25.0;
 
 };
+
+///
+/// A bowl a robot can be set up with, as in lab37's Volume Fill. `name` is lab37's BowlSize
+/// enum and the key under the Catalog's volume_settings/bowls; the dimensions are that entry's
+/// fields. The nominal capacity is compiled in lab37, not set in the Catalog. Lid and sauce cups
+/// are shared, though each bowl carries its own lid row as the Catalog does.
+///
+struct BowlSize
+{
+    std::string name;  ///< "Bowl32Oz"
+    std::string label; ///< "32 oz"
+    double capacity_oz = 32.0;
+    double depth_mm = 45.0;
+    double rim_diameter_mm = 180.0;
+    double floor_diameter_mm = 160.0;
+    double lid_rise_mm = 5.0;
+    double lid_plateau_diameter_mm = 160.0;
+
+    /// Sets the bowl and lid of `g`, leaving its cups, pieces and mounding.
+    void apply_to(BowlGeometry &g) const;
+};
+
+/// lab37's compiled bowls, smallest first: the 32 oz bowl (remeasured 2026-11-05) and the 44 oz
+/// bowl (measured 2026-11-03), which differs only in depth. The first is the default.
+const std::vector<BowlSize> &compiled_bowl_sizes();
+
+/// The compiled bowl named `name`, or the first when there is none.
+const BowlSize &compiled_bowl_size(std::string_view name);
 
 /// Space left for food, in oz. With geometry off this is the capacity less the cups'
 /// charge. With it on, food may rise to the fill line the capacity reaches, unless the

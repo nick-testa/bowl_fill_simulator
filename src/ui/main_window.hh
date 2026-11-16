@@ -5,6 +5,8 @@
 #include "core/manual_entry.hh"
 #include "core/measurements.hh"
 #include "core/menu_model.hh"
+#include "core/portioner.hh"
+#include "core/takt.hh"
 #include "core/simulator.hh"
 
 #include "bowl_builder.hh"
@@ -12,6 +14,7 @@
 
 #include <QColor>
 #include <QHash>
+#include <QSet>
 #include <QMainWindow>
 #include <functional>
 #include <map>
@@ -135,6 +138,17 @@ private:
     void update_curve_note();
     /// Loads data/fitted_curves.json into the curves and updates the header warning.
     void load_fitted();
+    /// Tuned curves: ml_at_1_g and volume_exponent set by hand to try out (say, from the
+    /// Curve Tuner page). Kept in the preferences, never in data/, so the fit and
+    /// --export-volume-fill never see them.
+    void load_tuned();
+    /// Saves these as the tuned curves, applies them and recomputes the bowl.
+    void store_tuned(std::map<std::string, TunedCurve> tuned);
+    /// Rebuilds the tuned-curve rows on the Measurements page from the curves.
+    void fill_tuned_rows();
+    /// Reads the Curve Tuner's lines off the clipboard and tunes those curves.
+    void paste_tuned();
+    void update_tuned_state();
     QString pieces_path() const;
     QString mounds_path() const;
     QString groups_path() const;
@@ -143,6 +157,9 @@ private:
     /// An ingredient's own mound slope, or -1 to take the default.
     double mound_slope_for(const QString &name) const;
     BowlGeometry geometry() const;
+    /// The bowl size picked on the main page, with its measurements from the drawer.
+    BowlSize bowl_size() const;
+    void set_bowl_size(int index);
     DispenseVariation dispense() const;
     void update_fill_note(const SimResult &r);
     void update_geometry_note(double capacity_oz, const SauceCups &sauce,
@@ -179,6 +196,18 @@ private:
 
     const Menu *menu() const;
     SimSettings legacy_settings() const;
+    /// Each station's portioner cup, from Settings → Portioner cups.
+    PortionerSettings portioner_settings() const;
+    /// The line and its default station times, from Settings → Robot stations.
+    StationLayout station_layout() const;
+    /// The ideal single-bowl time for `items` (at their final_g) and `sauces` on `m`.
+    BowlTime bowl_time_for(const Menu &m, const std::vector<BowlItem> &items, const QStringList &sauces) const;
+    void show_bowl_time(const BowlTime &t);
+    /// Rebuilds the Portioner cups page's table for the current brand.
+    void update_portioner_table();
+    /// Once per brand per session: an alert listing the recipes with a portion that needs
+    /// more than one portioner cup.
+    void alert_portioner(const QString &brand);
     /// An ingredient as both views put it in a bowl, before any portion edits.
     BowlItem menu_item(const Ingredient &ingredient) const;
     /// The most the Bowl Builder fills a bowl to, as a share of the food room: the menu's
@@ -286,7 +315,9 @@ private:
     QComboBox *base1_ = nullptr;
     QComboBox *base2_ = nullptr;
     QDoubleSpinBox *floor_ = nullptr;
-    QDoubleSpinBox *capacity_ = nullptr;
+    /// The header's bowl size toggle, in compiled_bowl_sizes() order.
+    std::vector<QPushButton *> bowl_buttons_;
+    int bowl_index_ = 0;
     QDoubleSpinBox *load_transfer_ = nullptr;
     QCheckBox *split_ = nullptr;
     QCheckBox *compress_ = nullptr;
@@ -295,10 +326,12 @@ private:
     QWidget *ramp_panel_ = nullptr;
     QPushButton *unit_oz_ = nullptr;
     QPushButton *unit_ml_ = nullptr;
-    QLabel *capacity_label_ = nullptr;
     QPushButton *about_ = nullptr;
     QPushButton *issues_ = nullptr;   ///< shown only when the menus carry data issues
     QPushButton *fit_state_ = nullptr; ///< shown when fitted curves are missing or out of date
+    QPushButton *tuned_state_ = nullptr; ///< shown while any curve is tuned by hand
+    QWidget *tuned_rows_ = nullptr;      ///< holds one row per curve; rebuilt by fill_tuned_rows()
+    int measurements_page_ = -1;
     QString fit_message_;              ///< why, for the header button and the curve note
     QStringList menu_issues_;
     NameMappings name_maps_;           ///< data/ingredient_aliases.csv
@@ -308,11 +341,20 @@ private:
     RollOffAngles roll_off_;           ///< data/ingredient_rolloff.csv
     IngredientColours colours_;        ///< data/ingredient_colours.csv
     QCheckBox *heights_ = nullptr;     ///< judge fit by height under the lid
-    QDoubleSpinBox *depth_ = nullptr;
-    QDoubleSpinBox *headroom_ = nullptr;
-    QDoubleSpinBox *bowl_top_d_ = nullptr;
-    QDoubleSpinBox *bowl_bottom_d_ = nullptr;
-    QDoubleSpinBox *lid_plateau_d_ = nullptr;
+    /// One bowl size's measurements in the drawer, in compiled_bowl_sizes() order, as the
+    /// Catalog's volume_settings/bowls/<BowlSize> entry has them.
+    struct BowlSizeControls
+    {
+        BowlSize compiled;
+        QDoubleSpinBox *capacity = nullptr;   ///< functional fill, in the display unit
+        QLabel *capacity_label = nullptr;
+        QDoubleSpinBox *depth = nullptr;
+        QDoubleSpinBox *rim_d = nullptr;
+        QDoubleSpinBox *floor_d = nullptr;
+        QDoubleSpinBox *lid_rise = nullptr;
+        QDoubleSpinBox *lid_plateau_d = nullptr;
+    };
+    std::vector<BowlSizeControls> bowl_sizes_;
     QDoubleSpinBox *cup_h_ = nullptr;
     QDoubleSpinBox *cup_d_ = nullptr;
     QDoubleSpinBox *cup_base_d_ = nullptr;
@@ -340,6 +382,24 @@ private:
     QDoubleSpinBox *step_target_ml_ = nullptr;
     QTableWidget *step_table_ = nullptr;
     QLabel *step_note_ = nullptr;
+    // Portioner cups: each station's cup, and what it holds of each ingredient.
+    QDoubleSpinBox *portioner_ml_ = nullptr;
+    QDoubleSpinBox *portioner_pct_ = nullptr;
+    QLabel *portioner_usable_ = nullptr;
+    QTableWidget *portioner_table_ = nullptr;
+    QLabel *portioner_note_ = nullptr;
+    QLabel *verdict_portioner_ = nullptr;   ///< the bowl's portions needing more than one cup
+    QSet<QString> portioner_alerted_;       ///< brands already alerted this session
+    // Bowl time: measured station and conveyor times, and the defaults for the rest.
+    TaktData takt_;
+    QDoubleSpinBox *timing_extra_pct_ = nullptr, *timing_min_visits_ = nullptr;
+    QDoubleSpinBox *timing_first_ = nullptr, *timing_last_ = nullptr, *timing_hop_ = nullptr;
+    QDoubleSpinBox *timing_bowl_ = nullptr, *timing_align_ = nullptr, *timing_lid_ = nullptr;
+    QDoubleSpinBox *timing_mover_ = nullptr, *timing_ingredient_ = nullptr, *timing_sauce_ = nullptr;
+    QCheckBox *timing_alignment_ = nullptr;
+    QLabel *time_head_ = nullptr;
+    QTableWidget *time_table_ = nullptr;
+    QLabel *time_note_ = nullptr;
     QLabel *recipe_note_ = nullptr;
     QLabel *floor_note_ = nullptr;
     QPushButton *floor_reset_ = nullptr;

@@ -146,8 +146,20 @@ void CurveChart::paintEvent(QPaintEvent *)
         p.setPen(QPen(colour, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPath(body);
 
+        // A tuned curve keeps its fitted one behind it, faint, for comparison.
+        if (const Fit *was = curves_->untuned_fit(ss(name)); f->tuned && was) {
+            QPainterPath fitted;
+            fitted.moveTo(X(f->lo_g), Y(was->volume_oz(f->lo_g)));
+            for (double g = f->lo_g; g <= f->hi_g; g += stepg)
+                fitted.lineTo(X(g), Y(was->volume_oz(g)));
+            fitted.lineTo(X(f->hi_g), Y(was->volume_oz(f->hi_g)));
+            p.setPen(QPen(faded, 1.3, Qt::DotLine));
+            p.drawPath(fitted);
+        }
+
         QString label = name;
         label.remove(" Base");
+        if (f->tuned) label += " (tuned)";
         p.setFont(theme::font(theme::Text::Caption, true));
         p.setPen(colour);
         const QPointF end(X(f->hi_g), Y(f->volume_oz(f->hi_g)));

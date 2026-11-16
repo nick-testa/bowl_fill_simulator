@@ -3,15 +3,20 @@
 #include "core/fitted_curves.hh"
 #include "core/step_table.hh"
 #include "core/sweep.hh"
+#include "core/plan_api.hh"
+#include "core/text.hh"
 #include "core/volume_fill_export.hh"
+#include "ui/bowl_size_prefs.hh"
 #include "ui/main_window.hh"
 #include "ui/manual_entry_settings.hh"
+#include "ui/plan_server.hh"
 #include "ui/qt_text.hh"
 #include "ui/theme.hh"
 #include "ui/units.hh"
 
 #include <QApplication>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QLoggingCategory>
 #include <QCommandLineParser>
 #include <QDateTime>
@@ -23,7 +28,10 @@
 #include <QSettings>
 #include <QTimer>
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -49,21 +57,22 @@ bowlfill::LoadResult load_configured_menus(const QString &asset_dir)
     return loaded;
 }
 
-/// The bowl, lid and cup dimensions last set in the window. The height model is on
-/// unless the window turned it off or --volume-only asks for the old model.
-bowlfill::BowlGeometry configured_geometry(bool volume_only)
+/// A bowl size with the measurements last set for it in the window; by default the size
+/// the window last picked.
+bowlfill::BowlSize configured_bowl_size(const QString &name = bowlfill::bowl_prefs::selected_name())
+{
+    return bowlfill::bowl_prefs::saved(bowlfill::compiled_bowl_size(ss(name)));
+}
+
+/// The bowl, lid and cup dimensions last set in the window, for `bowl`. The height model
+/// is on unless the window turned it off or --volume-only asks for the old model.
+bowlfill::BowlGeometry configured_geometry(bool volume_only, const bowlfill::BowlSize &bowl)
 {
     using namespace bowlfill;
     const QSettings prefs;
     BowlGeometry g;
     g.enabled = !volume_only && prefs.value("geometry/enabled", true).toBool();
-    g.depth_mm = prefs.value("bowl/depth_mm", g.depth_mm).toDouble();
-    g.top_diameter_mm = prefs.value("bowl/top_diameter_mm", g.top_diameter_mm).toDouble();
-    g.bottom_diameter_mm =
-        prefs.value("bowl/bottom_diameter_mm", g.bottom_diameter_mm).toDouble();
-    g.lid_headroom_mm = prefs.value("lid/headroom_mm", g.lid_headroom_mm).toDouble();
-    g.lid_plateau_diameter_mm =
-        prefs.value("lid/plateau_diameter_mm", g.lid_plateau_diameter_mm).toDouble();
+    bowl.apply_to(g);
     g.cup_height_mm = prefs.value("cups/height_mm", g.cup_height_mm).toDouble();
     g.cup_diameter_mm = prefs.value("cups/top_diameter_mm", g.cup_diameter_mm).toDouble();
     g.cup_base_diameter_mm =
@@ -187,7 +196,9 @@ int run_audit(const QString &asset_dir, const QString &want, bool volume_only)
             continue;
         matched = true;
         SimSettings legacy;
-        legacy.geometry = configured_geometry(volume_only);
+        const BowlSize bowl = configured_bowl_size();
+        legacy.bowl_capacity_oz = bowl.capacity_oz;
+        legacy.geometry = configured_geometry(volume_only, bowl);
         legacy.sauce.cup_ml = configured_cup_ml();
         legacy.dispense = configured_dispense();
         const BrandAudit audit = audit_brand(m, curves, legacy, configured_volume_fill());
@@ -203,10 +214,109 @@ int run_audit(const QString &asset_dir, const QString &want, bool volume_only)
     return 0;
 }
 
+/// What the Volume Fill API plans with: the measured curves and the menus, loaded once,
+/// with the active brands' menus searched first.
+struct PlanData
+{
+    bowlfill::CurveSet curves;
+    std::vector<bowlfill::Menu> menus;
+};
+
+bool load_plan_data(const QString &asset_dir, PlanData &data)
+{
+    using namespace bowlfill;
+    SquashFit squash;
+    if (!load_cli_curves(asset_dir, data.curves, &squash, true)) return false;
+    data.menus = load_configured_menus(asset_dir).menus;
+    std::vector<std::string> active;
+    load_active_brands(ss(asset_dir + "/data/active_brands.csv"), active);
+    std::stable_partition(data.menus.begin(), data.menus.end(), [&](const Menu &m) {
+        return std::any_of(active.begin(), active.end(),
+                           [&](const std::string &a) { return iequals(a, m.brand); });
+    });
+    return true;
+}
+
+/// The API's defaults: the settings and hand-tuned curves last set in the window, read
+/// afresh each time.
+bowlfill::PlanContext plan_context(PlanData &data)
+{
+    using namespace bowlfill;
+    std::map<std::string, TunedCurve> tuned;
+    const QVariantMap saved = QSettings().value("curves/tuned").toMap();
+    for (auto it = saved.begin(); it != saved.end(); ++it) {
+        const QVariantList v = it.value().toList();
+        if (v.size() == 2)   // saved in ml, as the window's Curve Tuner gives them
+            tuned[ss(it.key())] = {v[0].toDouble() / CurveSet::kMlPerFlOz, v[1].toDouble()};
+    }
+    data.curves.set_tuned(std::move(tuned));
+
+    PlanContext ctx;
+    ctx.curves = &data.curves;
+    ctx.menus = &data.menus;
+    PlanDefaults &d = ctx.defaults;
+    for (const BowlSize &b : compiled_bowl_sizes()) d.bowl_sizes.push_back(bowl_prefs::saved(b));
+    d.bowl_size = ss(bowl_prefs::selected_name());
+    const BowlSize bowl = configured_bowl_size();
+    d.settings.bowl_capacity_oz = bowl.capacity_oz;
+    d.settings.geometry = configured_geometry(false, bowl);
+    d.settings.sauce.cup_ml = configured_cup_ml();
+    d.settings.dispense = configured_dispense();
+    // The window's defaults; it does not remember compression.
+    d.settings.compress = true;
+    d.settings.load_transfer = 1.0;
+    d.volume_fill = configured_volume_fill();
+    return ctx;
+}
+
+/// Plans the bowl (or bowls) in `path` ("-" for stdin) and prints the JSON reply.
+int run_plan(const QString &asset_dir, const QString &path)
+{
+    using namespace bowlfill;
+    QTextStream err(stderr);
+    QFile in;
+    bool opened = false;
+    if (path.isEmpty() || path == "-") {
+        opened = in.open(stdin, QIODevice::ReadOnly);
+    } else {
+        in.setFileName(path);
+        opened = in.open(QIODevice::ReadOnly);
+    }
+    if (!opened) {
+        err << "cannot read " << path << "\n";
+        return 2;
+    }
+    const QByteArray request = in.readAll();
+    PlanData data;
+    if (!load_plan_data(asset_dir, data)) return 2;
+    const PlanReply reply = plan_volume_fill_json(request.toStdString(), plan_context(data));
+    std::cout << reply.body << "\n";
+    return reply.ok ? 0 : 1;
+}
+
+/// Serves the Volume Fill API on 127.0.0.1:`port` until killed.
+int run_serve(QCoreApplication &app, const QString &asset_dir, quint16 port)
+{
+    using namespace bowlfill;
+    QTextStream err(stderr);
+    auto data = std::make_shared<PlanData>();
+    if (!load_plan_data(asset_dir, *data)) return 2;
+    auto *server = new PlanServer([data] { return plan_context(*data); }, &app);
+    QString why;
+    if (!server->listen(port, &why)) {
+        err << "cannot listen on 127.0.0.1:" << port << ": " << why << "\n";
+        return 2;
+    }
+    err << "Volume Fill API on http://127.0.0.1:" << server->port()
+        << "  (POST /plan, GET /ingredients, GET /health, GET / for the format)\n"
+        << Qt::flush;
+    return app.exec();
+}
+
 /// Writes lab37's volume_fill_curves.cc (the default curve of every ingredient, keyed by
 /// production name, and Volume Fill's settings as last set in the window) and, given a
-/// manifest path, the JSON of values for the Catalog's volume_curve fields. Compression and
-/// the bowl's capacity are not remembered by the window, so they take its defaults.
+/// manifest path, the JSON of values for the Catalog's volume_curve fields. Compression is
+/// not remembered by the window, so it takes its default.
 int run_export_volume_fill(const QString &asset_dir, const QString &path, const QString &manifest_path)
 {
     using namespace bowlfill;
@@ -217,8 +327,12 @@ int run_export_volume_fill(const QString &asset_dir, const QString &path, const 
     if (!load_cli_curves(asset_dir, curves, &squash)) return 2;
     const LoadResult loaded = load_configured_menus(asset_dir);
 
+    // lab37's generated defaults are the 32 oz bowl's, whichever size the window shows;
+    // lab37 compiles the 44 oz bowl itself.
     SimSettings settings;
-    settings.geometry = configured_geometry(false);
+    const BowlSize bowl = configured_bowl_size(qs(compiled_bowl_sizes().front().name));
+    settings.bowl_capacity_oz = bowl.capacity_oz;
+    settings.geometry = configured_geometry(false, bowl);
     settings.sauce.cup_ml = configured_cup_ml();
     settings.compress = true;
     settings.load_transfer = 1.0;
@@ -324,7 +438,9 @@ int run_sweep_cli(const QString &asset_dir, const QString &want, const QString &
     std::int64_t last_pct = -1;
     std::vector<SweepTotals> totals;
     SimSettings legacy;
-    legacy.geometry = configured_geometry(volume_only);
+    const BowlSize bowl = configured_bowl_size();
+    legacy.bowl_capacity_oz = bowl.capacity_oz;
+    legacy.geometry = configured_geometry(volume_only, bowl);
     legacy.sauce.cup_ml = configured_cup_ml();
     legacy.dispense = configured_dispense();
     run_sweep(menus, curves, legacy, &costs,
@@ -431,8 +547,12 @@ int main(int argc, char **argv)
     QLoggingCategory::setFilterRules("qt.qpa.wayland.textinput.warning=false");
 
     QApplication app(argc, argv);
+    // The name QSettings and the asset copy are filed under; changing it would orphan
+    // every saved setting. Windows show the display name.
     app.setApplicationName("Bowl Fill Simulator");
+    app.setApplicationDisplayName("Crystal Bowl");
     app.setOrganizationName("Lab37");
+    app.setWindowIcon(QIcon(":/better_crystal_bowl.png"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(
@@ -519,9 +639,37 @@ int main(int argc, char **argv)
                                   "\"-\" writes to stdout.",
                                   "file");
     parser.addOption(export_fit);
+    QCommandLineOption plan("plan",
+                            "Volume Fill API: read a bowl (or an array of bowls) as JSON from "
+                            "the file (\"-\" for stdin), print the dispense targets as JSON, and "
+                            "exit. --plan-help shows the format.",
+                            "file");
+    parser.addOption(plan);
+    QCommandLineOption plan_help("plan-help", "Print the Volume Fill API's JSON format and exit.");
+    parser.addOption(plan_help);
+    QCommandLineOption serve("serve",
+                             "Serve the Volume Fill API over HTTP on 127.0.0.1 at this port "
+                             "(POST /plan) without opening a window, until stopped.",
+                             "port");
+    parser.addOption(serve);
     parser.process(app);
     const QString asset_dir = parser.isSet(assets) ? QDir(parser.value(assets)).absolutePath()
                                                    : default_asset_dir();
+
+    if (parser.isSet(plan_help)) {
+        std::cout << bowlfill::plan_api_help();
+        return 0;
+    }
+    if (parser.isSet(plan)) return run_plan(asset_dir, parser.value(plan));
+    if (parser.isSet(serve)) {
+        bool ok = false;
+        const uint port = parser.value(serve).toUInt(&ok);
+        if (!ok || port > 65535) {
+            QTextStream(stderr) << "--serve needs a port number\n";
+            return 2;
+        }
+        return run_serve(app, asset_dir, static_cast<quint16>(port));
+    }
 
     if (parser.isSet(sweep))
         return run_sweep_cli(asset_dir, parser.value(sweep),

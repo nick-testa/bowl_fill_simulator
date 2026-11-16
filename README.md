@@ -387,6 +387,32 @@ same curve an imperial one would. `1 fl oz = 29.5735295625 ml`, exact by definit
 checked without a display server. Pair it with `--scale 2` for a sharp PNG — an
 offscreen surface is 1x otherwise, and small chart labels suffer for it.
 
+## Volume Fill API
+
+Send a bowl as JSON and get back the grams Volume Fill would dispense, planned with this
+app's curves, menus and saved settings. Fields are named as in lab37 and its Catalog, and
+volumes are in ml. Only `ingredients` is required; everything else takes the window's value.
+
+```
+echo '{"brand": "Casa Condesa", "bowl_size": "Bowl44Oz", "fit_share": 0.85,
+       "ingredients": [{"name": "Mexican Rice [Retherm]", "grams": 180},
+                       {"name": "Suadero Beef", "grams": 110},
+                       {"name": "Cotija portion"}]}' | ./build/bowl-fill-simulator --plan -
+```
+
+The same request can be sent over HTTP. `--serve 8737` runs without a window and listens on
+127.0.0.1 only: `POST /plan`, `GET /ingredients?brand=…`, `GET /health`, and `GET /` for the
+format. `--plan-help` prints the full format. The server loads curves and menus once, at
+start. Settings and hand-tuned curves are read again for every request, so changes made in
+the window apply at once.
+
+Each ingredient is matched by its menu spelling or the simulator's name, which gives its
+kind, `step_g`, `max_g` and piece height; the request's own values override them, and
+`ml_at_1_g` / `volume_exponent` override its curve as the Catalog's `volume_curve` would.
+A sauce takes a cup. The reply gives each ingredient's `target_g` (in 5 g steps, as lab37
+dispenses) with the bowl's status, volumes, overfill chance, the settings used and any
+warnings. A single bowl or an array of bowls can be sent.
+
 ## Exporting Volume Fill to lab37
 
 lab37 runs Volume Fill in `lab37/orders/volume_fill_algorithm.cc`. Each ingredient's
