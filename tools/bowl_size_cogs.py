@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Run bowl compositions through Crystal Bowl (Volume Fill) at 32oz and 44oz."""
+"""Run bowl compositions through Crystal Bowl (Volume Fill) under several bowl size / fill scenarios."""
 import argparse, csv, json, os, subprocess, sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SIMULATOR = REPO / "build" / "bowl-fill-simulator"
 BRAND = "The Hungry Cowgirl"
-BOWL_SIZES = {"32oz": "Bowl32Oz", "44oz": "Bowl44Oz"}
+# scenario label -> (Crystal Bowl bowl_size, fit_share). Add a line here to simulate another scenario.
+SCENARIOS = {
+    "32oz_85": ("Bowl32Oz", 0.85),
+    "44oz_85": ("Bowl44Oz", 0.85),
+    "44oz_75": ("Bowl44Oz", 0.75),
+}
 
 # column_key -> ingredient name as the robot spells it. Must match Step 3 in Hex.
 INGREDIENTS = {
@@ -72,25 +77,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("compositions_csv")
     parser.add_argument("results_csv")
-    parser.add_argument("--fit-share", type=float, default=0.85)
     parser.add_argument("--rice-max-g", type=float, default=425)
     args = parser.parse_args()
 
     compositions = read_compositions(args.compositions_csv)
-    out_columns = ["comp_id", "bowls", "bowl_size", "cb_status"] + [f"{k}_g" for k in INGREDIENTS]
+    out_columns = ["comp_id", "bowls", "scenario", "cb_status"] + [f"{k}_g" for k in INGREDIENTS]
     out_rows = []
 
-    for size_label, bowl_size in BOWL_SIZES.items():
-        requests = [build_request(c, bowl_size, args.fit_share, args.rice_max_g) for c in compositions]
+    for scenario, (bowl_size, fit_share) in SCENARIOS.items():
+        requests = [build_request(c, bowl_size, fit_share, args.rice_max_g) for c in compositions]
         replies = run_simulator(requests)
         for composition, reply in zip(compositions, replies):
             if "error" in reply:
-                sys.exit(f"comp_id {composition['comp_id']} at {size_label}: {reply['error']}")
+                sys.exit(f"comp_id {composition['comp_id']} in {scenario}: {reply['error']}")
             # Crystal Bowl returns dispensed ingredients with target_g (5 g steps).
             # Sauces are cups: not changed, so they keep their input grams.
             planned = {i["name"]: i["target_g"] for i in reply["ingredients"]}
             row = {"comp_id": composition["comp_id"], "bowls": composition["bowls"],
-                   "bowl_size": size_label, "cb_status": reply["status"]}
+                   "scenario": scenario, "cb_status": reply["status"]}
             for key, name in INGREDIENTS.items():
                 row[f"{key}_g"] = planned.get(name, composition["grams"].get(key, 0))
             out_rows.append(row)
@@ -100,7 +104,7 @@ def main():
         writer.writeheader()
         writer.writerows(out_rows)
 
-    info = {"simulator": simulator_version(), "brand": BRAND, "fit_share": args.fit_share,
+    info = {"simulator": simulator_version(), "brand": BRAND, "scenarios": SCENARIOS,
             "rice_max_g": args.rice_max_g, "compositions": len(compositions),
             "bowls": sum(c["bowls"] for c in compositions)}
     Path(args.results_csv).with_name("run_info.json").write_text(json.dumps(info, indent=2))

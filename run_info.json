@@ -1,0 +1,24 @@
+{
+  "simulator": {
+    "commit": "caa37060eb4e07c11512817b944362d8d7ec84d1",
+    "uncommitted_changes": true
+  },
+  "brand": "The Hungry Cowgirl",
+  "scenarios": {
+    "32oz_85": [
+      "Bowl32Oz",
+      0.85
+    ],
+    "44oz_85": [
+      "Bowl44Oz",
+      0.85
+    ],
+    "44oz_75": [
+      "Bowl44Oz",
+      0.75
+    ]
+  },
+  "rice_max_g": 425.0,
+  "compositions": 79,
+  "bowls": 181
+}

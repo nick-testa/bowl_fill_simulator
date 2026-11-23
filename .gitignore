@@ -5,3 +5,6 @@ build/
 
 /.quarto/
 **/*.quarto_ipynb
+
+# large local report output (>100 MB, GitHub rejects it)
+the-hungry-cowgirl-full-report-test.csv
