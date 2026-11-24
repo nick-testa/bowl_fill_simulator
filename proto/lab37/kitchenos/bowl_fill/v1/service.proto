@@ -1,0 +1,313 @@
+syntax = "proto3";
+
+package lab37.kitchenos.bowl_fill.v1;
+
+import "lab37/kitchenos/bowl_fill/v1/bowl_fill.proto";
+
+// DRAFT. The bowl fill simulator as a KitchenOS service. RPC names follow proto/README.md's
+// gRPC Verb Spec.
+//
+// Nothing is read from files. The service reads each input live from where it already lives,
+// and the client sends only ids and what-if overrides:
+//
+//   menus, recipes, portions        KitchenOS menu service (GetBrandMenus, GetMenuItemComponents)
+//   menu item -> Catalog ingredient  menu service (ListMenuItemCatalogMappingsFor)
+//   kind, step_g, max_g, minimums,   KitchenOS (TBD which service). Defaults only: every one can
+//     dynamic_portion_increases        be overridden per call (BowlItemInput, SimulationSettings)
+//   robot stations <-> ingredients  Catalog / robot service (ListRobotsConfigsForFacility)
+//   bowl sizes, lid, sauce cups      Catalog (volume_settings/bowls/<BowlSize>)
+//   hand-tuned volume curves         Catalog (ingredients[name].volume_curve)
+//   cost per g                       ItemRegistry (GetItemDefinitionRollup)
+//   measurements, fitted curves,     this service's own store
+//     ingredient physical profiles
+//   station dwell, conveyor times    this service's own store, for now (seeded from the Hex
+//                                      export); later an analytics source behind the same RPC
+//
+// This service owns only the last two rows. The Go service reaches them through a storage
+// interface, so the contract does not name the database (Postgres is the likely first one).
+//
+// Permissions: each RPC notes the KitchenOS auth/v2 Permission flag it needs on a new
+// bowl-fill resource (TBD: PERMISSION_RESOURCE_BOWL_FILL or similar). Proposed roles:
+//   viewer       can_read                       every List/Get/Compute (what-ifs save nothing)
+//   user         + can_create                   upload measurement batches
+//   owner/admin  + can_write, can_archive        profiles, fitted curves, station times, archiving
+// For now everyone gets all four.
+service BowlFillService {
+  // -------------------- One bowl --------------------
+  // ComputeBowlFill runs one bowl through Legacy and/or Volume Fill. The main screen.
+  // Permission: read.
+  rpc ComputeBowlFill(ComputeBowlFillRequest) returns (ComputeBowlFillResponse) {}
+
+  // -------------------- Brand tables (all permission: read) --------------------
+  // ListIngredientsForBrand: what a brand's menu says about each ingredient, and its
+  // dynamic_portion_increases rules: the defaults a page shows and lets the user override.
+  rpc ListIngredientsForBrand(ListIngredientsForBrandRequest) returns (ListIngredientsForBrandResponse) {}
+  // ListRecipesForBrand: the menu items a bowl can start from.
+  rpc ListRecipesForBrand(ListRecipesForBrandRequest) returns (ListRecipesForBrandResponse) {}
+  // ComputeBrandAudit: every recipe of a brand, worst first (the feasibility report).
+  rpc ComputeBrandAudit(ComputeBrandAuditRequest) returns (ComputeBrandAuditResponse) {}
+  // ComputeStepTable: volume per gram, for choosing step_g.
+  rpc ComputeStepTable(ComputeStepTableRequest) returns (ComputeStepTableResponse) {}
+  // ComputePortionerTable: what one portioner cup holds of each ingredient.
+  rpc ComputePortionerTable(ComputePortionerTableRequest) returns (ComputePortionerTableResponse) {}
+  // ComputeSweep: every orderable bowl. Can be millions of rows, so it streams: rows first,
+  // then one final message carrying the totals.
+  rpc ComputeSweep(ComputeSweepRequest) returns (stream ComputeSweepResponse) {}
+
+  // -------------------- Config (read-only: edited in the Catalog) --------------------
+  // ListBowlSizes: the Catalog's volume_settings/bowls, with sauce cups and lid. Permission: read.
+  rpc ListBowlSizes(ListBowlSizesRequest) returns (ListBowlSizesResponse) {}
+  // GetDefaultSettings: what a ComputeBowlFill with no overrides would use. Permission: read.
+  rpc GetDefaultSettings(GetDefaultSettingsRequest) returns (GetDefaultSettingsResponse) {}
+
+  // -------------------- Measurements and curves (this service's own store) --------------------
+  // Ingredient profiles: physical properties no other service keeps (piece height, mound
+  // slope, roll-off, pool group), stored with the density data.
+  rpc ListIngredientProfiles(ListIngredientProfilesRequest) returns (ListIngredientProfilesResponse) {} // read
+  rpc UpdateIngredientProfile(UpdateIngredientProfileRequest) returns (UpdateIngredientProfileResponse) {} // write
+  rpc ListMeasurementBatches(ListMeasurementBatchesRequest) returns (ListMeasurementBatchesResponse) {} // read
+  rpc CreateMeasurementBatch(CreateMeasurementBatchRequest) returns (CreateMeasurementBatchResponse) {} // create
+  rpc ArchiveMeasurementBatch(ArchiveMeasurementBatchRequest) returns (ArchiveMeasurementBatchResponse) {} // archive
+  // ListVolumeCurves: every curve in use, its source and how far to trust it. The Catalog's
+  // hand-tuned curve wins where there is one; otherwise the fitted curve from the store.
+  rpc ListVolumeCurves(ListVolumeCurvesRequest) returns (ListVolumeCurvesResponse) {} // read
+  // CreateFittedCurves: store a curve fit's output (the Bayesian fit runs outside Go and
+  // posts its results here), replacing the previous fit. Permission: write.
+  rpc CreateFittedCurves(CreateFittedCurvesRequest) returns (CreateFittedCurvesResponse) {}
+  // ComputeSquashFit: fit load_transfer from the mixed bowls, and check the 80% ranges.
+  rpc ComputeSquashFit(ComputeSquashFitRequest) returns (ComputeSquashFitResponse) {} // read
+
+  // -------------------- Station times (temporary home) --------------------
+  // ListStationTimes: the dwell and conveyor times the takt estimate uses, and where they came
+  // from. Permission: read.
+  rpc ListStationTimes(ListStationTimesRequest) returns (ListStationTimesResponse) {}
+  // CreateStationTimes: replace the stored times with a new set (today: the Hex notebook's
+  // export, loaded by a script), so they refresh without a deploy. Goes away once an
+  // analytics source feeds ListStationTimes directly. Permission: write.
+  rpc CreateStationTimes(CreateStationTimesRequest) returns (CreateStationTimesResponse) {}
+}
+
+// ---------- ComputeBowlFill ----------
+// A bowl from a live menu item, by hand, or both: start from the recipe, then `items` add
+// ingredients or override the recipe's.
+message ComputeBowlFillRequest {
+  string brand_id = 1;
+  // KOS menu item ids are not unique across menu versions, so the menu is named too.
+  // Empty = the brand's live menu.
+  optional string menu_id = 10;
+  optional string menu_item_id = 2;
+  repeated BowlItemInput items = 3;
+  repeated string sauces = 4; // one cup each; added to the recipe's
+  string bowl_size = 5; // "Bowl32Oz"; empty = the brand's configured bowl
+  // Build the bowl as this robot is set up: its stations' ingredients, its line for the
+  // conveyor times, and its measured dwell times. Empty = the brand's default robot.
+  // (Replaces the desktop app's Manual Entry stations.)
+  optional string robot_id = 11;
+  repeated Algorithm algorithms = 6; // empty = both
+  SimulationSettings settings = 7; // what-if overrides; all optional
+  bool include_cost = 8;
+  bool include_time = 9;
+}
+
+message ComputeBowlFillResponse {
+  repeated BowlFillResult results = 1; // one per algorithm asked for
+  ResolvedSettings settings = 2;
+  repeated string warnings = 3; // unknown ingredient, flat-rate curve, extrapolated, ...
+}
+
+// ---------- ListIngredientsForBrand ----------
+message ListIngredientsForBrandRequest {
+  string brand_id = 1;
+}
+
+message ListIngredientsForBrandResponse {
+  repeated Ingredient ingredients = 1; // bases, proteins, toppings, in menu order
+  repeated string sauces = 2;
+  repeated FloorRule floor_rules = 3; // dynamic_portion_increases, first match wins
+}
+
+// ---------- ListRecipesForBrand ----------
+message ListRecipesForBrandRequest {
+  string brand_id = 1;
+}
+
+message ListRecipesForBrandResponse {
+  repeated Recipe recipes = 1;
+}
+
+// ---------- ComputeBrandAudit ----------
+message ComputeBrandAuditRequest {
+  string brand_id = 1;
+  string bowl_size = 2;
+  SimulationSettings settings = 3;
+}
+
+message ComputeBrandAuditResponse {
+  BrandAuditSummary summary = 1;
+  repeated RecipeAudit rows = 2; // worst first
+  ResolvedSettings settings = 3;
+}
+
+// ---------- ComputeStepTable ----------
+message ComputeStepTableRequest {
+  string brand_id = 1;
+  double target_step_ml = 2; // the volume each step should add
+}
+
+message ComputeStepTableResponse {
+  repeated StepRow rows = 1;
+}
+
+// ---------- ComputePortionerTable ----------
+message ComputePortionerTableRequest {
+  string brand_id = 1;
+  optional PortionerSettings portioner = 2;
+}
+
+message ComputePortionerTableResponse {
+  repeated PortionerRow rows = 1;
+}
+
+// ---------- ComputeSweep ----------
+message ComputeSweepRequest {
+  repeated string brand_ids = 1;
+  string bowl_size = 2;
+  SweepLimits limits = 3;
+  SimulationSettings settings = 4;
+  // Only count the bowls (plan_sweep), so the UI can warn before a huge run.
+  bool plan_only = 5;
+}
+
+message ComputeSweepResponse {
+  string brand_id = 1;
+  oneof payload {
+    SweepRow row = 2;
+    SweepPlan plan = 3; // first message, and the only one when plan_only
+    SweepTotals totals = 4; // last message per brand
+  }
+}
+
+message SweepPlan {
+  int64 combinations = 1;
+  int32 recipes = 2;
+  int64 rows = 3;
+}
+
+// ---------- ListBowlSizes ----------
+message ListBowlSizesRequest {}
+
+message ListBowlSizesResponse {
+  repeated BowlSize bowl_sizes = 1; // smallest first
+}
+
+// ---------- GetDefaultSettings ----------
+message GetDefaultSettingsRequest {
+  string brand_id = 1;
+  string bowl_size = 2;
+}
+
+message GetDefaultSettingsResponse {
+  ResolvedSettings settings = 1;
+}
+
+// ---------- Ingredient profiles ----------
+message ListIngredientProfilesRequest {}
+
+message ListIngredientProfilesResponse {
+  repeated IngredientProfile profiles = 1;
+}
+
+message UpdateIngredientProfileRequest {
+  IngredientProfile profile = 1; // unset fields are left as they are
+}
+
+message UpdateIngredientProfileResponse {
+  IngredientProfile profile = 1;
+}
+
+// ---------- Measurements ----------
+message ListMeasurementBatchesRequest {
+  optional bool include_archived = 1;
+  bool include_bowls = 2; // false: names and counts only
+}
+
+message ListMeasurementBatchesResponse {
+  repeated MeasurementBatch batches = 1;
+}
+
+message CreateMeasurementBatchRequest {
+  MeasurementBatch batch = 1; // id is assigned
+  double empty_bowl_ml = 2; // the camera's zero error, applied to every scan
+}
+
+message CreateMeasurementBatchResponse {
+  MeasurementBatch batch = 1;
+  repeated string warnings = 2; // rows skipped, rescaled, impossible readings
+}
+
+message ArchiveMeasurementBatchRequest {
+  string id = 1;
+}
+
+message ArchiveMeasurementBatchResponse {}
+
+// ---------- Curves ----------
+message ListVolumeCurvesRequest {
+  repeated string ingredients = 1; // empty = all
+}
+
+message ListVolumeCurvesResponse {
+  repeated NamedCurve curves = 1;
+}
+
+message CreateFittedCurvesRequest {
+  FittedCurveSet fit = 1;
+}
+
+message CreateFittedCurvesResponse {
+  FittedCurveSet fit = 1; // with id and created_at assigned
+}
+
+message NamedCurve {
+  IngredientRef ingredient = 1;
+  string pool_group = 2;
+  CurveInfo info = 3;
+  // Both, so the UI can show where a hand-tuned Catalog curve departs from the data.
+  optional VolumeCurve catalog = 4;
+  optional VolumeCurve fitted = 5;
+}
+
+// ---------- Squash fit ----------
+message ComputeSquashFitRequest {}
+
+message ComputeSquashFitResponse {
+  int32 bowls = 1;
+  double load_transfer = 2;
+  bool at_bound = 3;
+  double rmse_uncompressed_ml = 4;
+  double rmse_default_ml = 5;
+  double rmse_fitted_ml = 6;
+  double mean_bias_ml = 7;
+  repeated string flat_rate = 8;
+  // check_ranges: about 8 in 10 measured mixed bowls should land inside their 80% range.
+  int32 range_inside = 9;
+  int32 range_below = 10;
+  int32 range_above = 11;
+}
+
+// ---------- Station times ----------
+message ListStationTimesRequest {
+  repeated string robots = 1; // empty = all
+}
+
+message ListStationTimesResponse {
+  StationTimeSet times = 1;
+}
+
+message CreateStationTimesRequest {
+  StationTimeSet times = 1;
+}
+
+message CreateStationTimesResponse {
+  StationTimeSet times = 1; // with id assigned
+}
