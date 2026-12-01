@@ -21,8 +21,10 @@ namespace bowlfill {
 /// rides along. Tabs spread apart when their edges are close, so a thin band, or an
 /// empty one, can still be taken hold of.
 ///
-/// Heights come from volumes through the bowl's taper and the pressed-in cups, so a band
-/// is exactly its ingredient's share of the bowl.
+/// Heights come from volumes through the bowl's taper, so a band is exactly its
+/// ingredient's volume. The sauce cups' room is not drawn under the food: the "full"
+/// and max lines are where the bowl's contents, cups included, may reach, and a dotted
+/// line below the max marks where the food must stop to leave the cups their space.
 ///
 class BowlEditor : public QWidget {
     Q_OBJECT
@@ -72,7 +74,10 @@ private:
     Frame frame() const;
     double y_at_mm(const Frame &f, double mm) const;
     double mm_at_y(const Frame &f, double y) const;
+    /// The surface with the sauce cups counted in: where the bowl's contents reach.
     double surface_mm(double food_oz) const;
+    /// The surface of the food alone, stacked from the floor without the cups.
+    double food_mm(double food_oz) const;
     double oz_at_mm(double mm) const;
     /// The layer whose tab or top edge is under `pos`, or -1.
     int hit(const Frame &f, const QPointF &pos) const;

@@ -69,14 +69,21 @@ double BowlEditor::surface_mm(double food_oz) const
     return food_surface_mm(sauce_, geometry_, food_oz);
 }
 
+double BowlEditor::food_mm(double food_oz) const
+{
+    SauceCups none = sauce_;
+    none.cups = 0;
+    return food_surface_mm(none, geometry_, food_oz);
+}
+
 double BowlEditor::oz_at_mm(double mm) const
 {
     if (mm <= 0) return 0.0;
     double lo = 0.0, hi = 1.0;
-    while (surface_mm(hi) < mm && hi < 1e4) hi *= 2.0;
+    while (food_mm(hi) < mm && hi < 1e4) hi *= 2.0;
     for (int i = 0; i < 50; ++i) {
         const double mid = (lo + hi) / 2.0;
-        (surface_mm(mid) < mm ? lo : hi) = mid;
+        (food_mm(mid) < mm ? lo : hi) = mid;
     }
     return (lo + hi) / 2.0;
 }
@@ -121,7 +128,7 @@ BowlEditor::Frame BowlEditor::frame() const
     double cum = 0.0;
     for (const Layer &l : layers_) {
         cum += std::max(0.0, l.oz);
-        f.edge_y.push_back(std::max(f.top_y, y_at_mm(f, surface_mm(cum))));
+        f.edge_y.push_back(std::max(f.top_y, y_at_mm(f, food_mm(cum))));
     }
     const int n = static_cast<int>(layers_.size());
     const double pitch = kTabHeight + kTabGap;
@@ -261,6 +268,25 @@ void BowlEditor::paintEvent(QPaintEvent *)
         if (max_oz_ > 0 && std::fabs(max_oz_ - room_oz_) > 0.05)
             level(max_oz_, pal.accent, Qt::DashLine,
                   QString("max %1%").arg(std::round(max_oz_ / room_oz_ * 100)));
+        // The layers are stacked at their own volume, so the cups' share sits above them:
+        // the food stops at this line, and the gap up to the max is the cups' room.
+        const double fill_oz = max_oz_ > 0 ? max_oz_ : room_oz_;
+        const double food_y = y_at_mm(f, food_mm(fill_oz));
+        const double max_y = y_at_mm(f, surface_mm(fill_oz));
+        if (max_y - food_y < -1.0) {
+            p.setPen(QPen(pal.ink_soft, 1.5, Qt::DotLine));
+            p.drawLine(QPointF(f.x0 - kShellMm * ppm - 6, food_y), QPointF(f.cut_x, food_y));
+            p.setFont(theme::font(theme::Text::Caption));
+            const QFontMetricsF cm(p.font());
+            const QString text = QString("space reserved for sauce cups (%1 × %2 ml)")
+                                     .arg(sauce_.cups)
+                                     .arg(sauce_.cup_ml, 0, 'f', 0);
+            const double gap = food_y - max_y;
+            const double ty = gap >= cm.height() + 2 ? (max_y + food_y) / 2 : food_y - cm.height() / 2 - 2;
+            p.drawText(QRectF(f.x0 + 6, ty - cm.height() / 2, f.cut_x - f.x0 - 12, cm.height()),
+                       Qt::AlignCenter, cm.elidedText(text, Qt::ElideRight, f.cut_x - f.x0 - 12));
+            p.setFont(label_font);
+        }
     }
 
     if (layers_.empty()) {

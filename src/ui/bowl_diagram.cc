@@ -96,7 +96,13 @@ void BowlDiagram::paintEvent(QPaintEvent *)
     const double total = result_.last().ounces;
     const bool over = total > cap;
     auto surface_mm = [&](double oz) { return food_surface_mm(set.sauce, g, oz); };
+    // The layers are drawn at their own volume, stacked from the floor; the cups' room
+    // is shown as a line above the food (the food room less the cups), not under it.
+    SauceCups no_cups = set.sauce;
+    no_cups.cups = 0;
+    auto layer_mm = [&](double oz) { return food_surface_mm(no_cups, g, oz); };
     const double food_mm = surface_mm(total);
+    const double food_top_mm = layer_mm(total);
     // Mounded, each ingredient piles at its own slope on the ones below it; surfaces[k]
     // is the bowl after k layers (mound_surfaces), surfaces[0] the empty bowl.
     const bool mound = g.mound;
@@ -165,6 +171,7 @@ void BowlDiagram::paintEvent(QPaintEvent *)
         return base_y - std::min(mm, g.depth_mm * (1.0 + kMaxDrawnOver)) * px_per_mm;
     };
     auto y_at_oz = [&](double oz) { return y_at_mm(surface_mm(oz)); };
+    auto y_at_layer_oz = [&](double oz) { return y_at_mm(layer_mm(oz)); };
     const double overflow_px = bowl_h * drawn_over;
 
     // ---- the bowl interior, and the heap above it -------------------------
@@ -231,9 +238,9 @@ void BowlDiagram::paintEvent(QPaintEvent *)
     };
     for (size_t k = 0; k < slices.size(); ++k) {
         Slice &s = slices[k];
-        s.y_bottom = y_at_oz(below_oz);
+        s.y_bottom = y_at_layer_oz(below_oz);
         below_oz += s.ounces;
-        s.y_top = y_at_oz(below_oz);
+        s.y_top = y_at_layer_oz(below_oz);
         p.setBrush(s.colour);
         p.setPen(Qt::NoPen);
         if (mound) {
@@ -257,11 +264,11 @@ void BowlDiagram::paintEvent(QPaintEvent *)
     p.restore();
 
     // The visible top surface of the food, only while it is still inside the bowl.
-    if (!mound && food_mm <= g.depth_mm) {
-        const double t = std::clamp(food_mm / g.depth_mm, 0.0, 1.0);
+    if (!mound && food_top_mm <= g.depth_mm) {
+        const double t = std::clamp(food_top_mm / g.depth_mm, 0.0, 1.0);
         const double hw = base_hw + (rim_hw - base_hw) * t;
         const double ell = base_ell + (rim_ell - base_ell) * t;
-        const double surface_y = y_at_mm(food_mm);
+        const double surface_y = y_at_mm(food_top_mm);
         p.setBrush(slices.back().colour.lighter(112));
         p.setPen(Qt::NoPen);
         p.drawEllipse(QRectF(cx - hw, surface_y - ell / 2, hw * 2, ell));
@@ -312,6 +319,7 @@ void BowlDiagram::paintEvent(QPaintEvent *)
     // ---- the food room: the fill line, or lower when cups or chunks need it ----
     // Carried out of the bowl to its label on the left, so it reads at a glance.
     bool room_is_fill_line = true;
+    bool cup_line_in_footer = false;
     {
         const double room_mm = surface_mm(cap);
         const double fill_mm = g.height_of_mm3(set.bowl_capacity_oz * 29.5735295625 * 1000.0);
@@ -324,6 +332,27 @@ void BowlDiagram::paintEvent(QPaintEvent *)
         p.setPen(pal.ink);
         p.drawText(QRectF(kMargin - 4, y - 9, gut.left - 4, 18), Qt::AlignRight | Qt::AlignVCenter,
                    room_is_fill_line ? "fill line" : "food room");
+
+        // Where the food itself stops when the room is full: the rest is the cups'.
+        const double food_y = y_at_mm(layer_mm(cap));
+        if (cups > 0 && g.enabled && food_y - y > 1.0) {
+            p.setPen(QPen(pal.ink_soft, 1.4, Qt::DotLine));
+            p.drawLine(QPointF(left, food_y), QPointF(cx + half_width_at(food_y) + 4, food_y));
+            p.setFont(foot_note_font);
+            const QFontMetricsF cm(p.font());
+            const QString text = QString("space reserved for sauce cups (%1 × %2)")
+                                     .arg(cups)
+                                     .arg(units::volume(set.sauce.cup_ml / 29.5735295625, true));
+            // Named in the gap when it fits there; otherwise the footer's "cups (dotted)".
+            if (food_y - y >= cm.height() + 2) {
+                const double ty = (y + food_y) / 2;
+                const double w = half_width_at(ty) * 2 - 12;
+                p.drawText(QRectF(cx - w / 2, ty - cm.height() / 2, w, cm.height()),
+                           Qt::AlignCenter, cm.elidedText(text, Qt::ElideRight, w));
+            } else {
+                cup_line_in_footer = true;
+            }
+        }
     }
 
     // ---- the 80% range: where real bowls of this recipe land ------------------
@@ -435,7 +464,8 @@ void BowlDiagram::paintEvent(QPaintEvent *)
     p.setPen(pal.ink_faint);
     const QString note =
         result_.settings.geometry.enabled
-            ? QString("%1 g · fill line %2 · %3 to cups and chunks")
+            ? QString(cup_line_in_footer ? "%1 g · fill line %2 · %3 to cups (dotted) and chunks"
+                                         : "%1 g · fill line %2 · %3 to cups and chunks")
                   .arg(std::round(result_.last().grams))
                   .arg(units::volume(result_.settings.bowl_capacity_oz, true),
                        units::volume(result_.settings.overhead_oz(), true))
