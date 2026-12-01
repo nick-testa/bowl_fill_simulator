@@ -155,8 +155,9 @@ message DispenseVariation {
 
 // PortionerSettings: the station's portioner cup.
 message PortionerSettings {
-  optional double capacity_ml = 1;
-  optional double fill_share = 2;
+  optional double capacity_ml = 1; // default 666
+  optional double fill_share = 2; // default 0.85
+  optional double max_g = 3; // the hardware's weight limit, default 300; 0 for none
 }
 
 // StationLayout (takt.hh). The stations themselves come from the robot's Catalog config;
@@ -352,6 +353,8 @@ message PortionerCheck {
   double ml = 2;
   double share = 3; // of one cup, to the brim
   int32 cups = 4; // > 1: cannot be prefilled ahead of the bowl
+  double weight_share = 5; // of max_g
+  bool over_weight = 6; // weight, not volume, sets cups
 }
 
 enum TimeSource {
@@ -475,6 +478,8 @@ message PortionerRow {
   double g_to_brim = 5;
   PortionerCheck portion = 6;
   PortionerCheck max = 7;
+  double g_per_cup = 8; // g_at_threshold capped at max_g
+
 }
 
 // SweepLimits: which bowls a customer could order.

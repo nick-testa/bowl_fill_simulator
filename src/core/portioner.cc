@@ -15,19 +15,46 @@ double PortionerSettings::usable_ml() const
     return std::max(0.0, capacity_ml) * std::clamp(fill_share, 0.0, 1.0);
 }
 
-int portioner_cups(double ml, const PortionerSettings &settings)
+namespace
 {
-    if (ml <= 0)
+
+/// Cups of `limit` each that `amount` takes. A hair of tolerance, so a portion landing
+/// exactly on the limit is one cup.
+int cups_of(double amount, double limit)
+{
+    return std::max(1, static_cast<int>(std::ceil(amount / limit - 1e-9)));
+}
+
+/// The cups weight alone takes; 0 when it is unlimited or there is nothing.
+int cups_by_weight(double grams, const PortionerSettings &settings)
+{
+    return settings.weight_limited() && grams > 0 ? cups_of(grams, settings.max_g) : 0;
+}
+
+} // namespace
+
+int portioner_cups(double ml, double grams, const PortionerSettings &settings)
+{
+    if (ml <= 0 && grams <= 0)
     {
         return 0;
     }
     const double usable = settings.usable_ml();
-    if (usable <= 0)
+    const int by_volume = usable > 0 && ml > 0 ? cups_of(ml, usable) : 0;
+    return std::max(by_volume, cups_by_weight(grams, settings));
+}
+
+std::string portioner_limit_text(const PortionerSettings &settings)
+{
+    std::string out = std::format("{}% of {} ml ({} ml)",
+                                  general(std::round(settings.fill_share * 100)),
+                                  general(std::round(settings.capacity_ml)),
+                                  general(std::round(settings.usable_ml())));
+    if (settings.weight_limited())
     {
-        return 0;
+        out += std::format(" or {} g", general(std::round(settings.max_g)));
     }
-    // A hair of tolerance, so a portion landing exactly on the threshold is one cup.
-    return std::max(1, static_cast<int>(std::ceil(ml / usable - 1e-9)));
+    return out;
 }
 
 double grams_in_ml(const BowlItem &item, double ml)
@@ -43,7 +70,9 @@ PortionerCheck portioner_check(const BowlItem &item, double grams, const Portion
     c.grams = std::max(0.0, grams);
     c.ml = item.volume_oz(c.grams) * CurveSet::kMlPerFlOz;
     c.share = settings.capacity_ml > 0 ? c.ml / settings.capacity_ml : 0.0;
-    c.cups = portioner_cups(c.ml, settings);
+    c.weight_share = settings.weight_limited() ? c.grams / settings.max_g : 0.0;
+    c.cups = portioner_cups(c.ml, c.grams, settings);
+    c.over_weight = c.cups > 1 && cups_by_weight(c.grams, settings) == c.cups;
     return c;
 }
 
@@ -86,12 +115,13 @@ std::string portioner_summary(const std::vector<PortionerCheck> &flags)
     std::vector<std::string> parts;
     for (const PortionerCheck &c : flags)
     {
-        parts.push_back(std::format("{} {} g, {} ml: {} cups ({}%)",
+        parts.push_back(std::format("{} {} g, {} ml: {} cups ({}%{})",
                                     c.ingredient,
                                     general(std::round(c.grams)),
                                     general(std::round(c.ml)),
                                     c.cups,
-                                    general(std::round(c.share * 100))));
+                                    general(std::round(c.share * 100)),
+                                    c.over_weight ? ", by weight" : ""));
     }
     return join(parts, "; ");
 }
@@ -119,6 +149,8 @@ std::vector<PortionerRow> portioner_table(const Menu &menu,
             row.source = choose_curve(name, kind, curves).source;
             row.g_at_threshold = grams_in_ml(item, settings.usable_ml());
             row.g_to_brim = grams_in_ml(item, settings.capacity_ml);
+            row.g_per_cup = settings.weight_limited() ? std::min(row.g_at_threshold, settings.max_g)
+                                                      : row.g_at_threshold;
             row.portion = portioner_check(item, ing->full_portion(), settings);
             row.max = portioner_check(item, ing->max_dispense_weight_g, settings);
             rows.push_back(row);
@@ -131,11 +163,12 @@ std::string portioner_table_csv(const std::string &brand,
                                 const std::vector<PortionerRow> &rows,
                                 const PortionerSettings &settings)
 {
-    std::string out = std::format("brand,ingredient,kind,curve,g_at_{}_pct,g_to_brim_{}_ml,"
+    std::string out = std::format("brand,ingredient,kind,curve,g_at_{}_pct,g_to_brim_{}_ml,g_per_cup_max_{}_g,"
                                   "portion_g,portion_ml,portion_pct_of_cup,portion_cups,"
                                   "max_g,max_ml,max_pct_of_cup,max_cups\n",
                                   general(std::round(settings.fill_share * 100)),
-                                  general(settings.capacity_ml));
+                                  general(settings.capacity_ml),
+                                  settings.weight_limited() ? general(settings.max_g) : std::string("none"));
     auto check = [](const PortionerCheck &c) {
         if (c.grams <= 0)
         {
@@ -145,13 +178,14 @@ std::string portioner_table_csv(const std::string &brand,
     };
     for (const PortionerRow &r : rows)
     {
-        out += std::format("{},{},{},{},{},{},{},{}\n",
+        out += std::format("{},{},{},{},{},{},{},{},{}\n",
                            csv_escape(brand),
                            csv_escape(r.ingredient),
                            to_string(r.kind),
                            curve_label(r.source),
                            fixed(r.g_at_threshold, 0),
                            fixed(r.g_to_brim, 0),
+                           fixed(r.g_per_cup, 0),
                            check(r.portion),
                            check(r.max));
     }

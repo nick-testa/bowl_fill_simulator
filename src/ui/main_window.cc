@@ -2050,7 +2050,8 @@ QWidget *MainWindow::build_settings()
             "Each station dispenses into a portioner cup under its auger before the bowl "
             "arrives, then tips it into the bowl. A portion that fits in one cup is ready and "
             "waiting; one that needs a second cup cannot be filled ahead, and the bowl waits "
-            "while the cup is refilled. Portions are read from each ingredient's curve "
+            "while the cup is refilled. A cup is full at the volume threshold or the weight "
+            "limit, whichever comes first. Portions are read from each ingredient's curve "
             "unloaded, as the food sits loose in the cup.");
         v->parentWidget()->setMaximumWidth(1180);
         const PortionerSettings def;
@@ -2066,6 +2067,14 @@ QWidget *MainWindow::build_settings()
         portioner_pct_->setToolTip("How full a cup may be before the portion is counted as needing "
                                    "another. Portions past it are flagged in the bowl, the report and "
                                    "the table below.");
+        portioner_g_ = make_spin(0, 5000, 5, 0);
+        portioner_g_->setSuffix(" g");
+        portioner_g_->setSpecialValueText("No limit");
+        portioner_g_->setFixedWidth(130);
+        portioner_g_->setValue(prefs.value("portioner/max_g", def.max_g).toDouble());
+        portioner_g_->setToolTip("The most food one cup may carry: past it the portioner hardware "
+                                 "has trouble, so the portion is counted as needing another cup "
+                                 "however much room is left. 0 for no limit.");
         portioner_usable_ = make_label("", "note");
         auto changed = [this](const char *key) {
             return [this, key](double val) {
@@ -2075,8 +2084,10 @@ QWidget *MainWindow::build_settings()
         };
         connect(portioner_ml_, &QDoubleSpinBox::valueChanged, this, changed("capacity_ml"));
         connect(portioner_pct_, &QDoubleSpinBox::valueChanged, this, changed("fill_pct"));
+        connect(portioner_g_, &QDoubleSpinBox::valueChanged, this, changed("max_g"));
         track_spin(page, portioner_ml_, [] { return PortionerSettings{}.capacity_ml; });
         track_spin(page, portioner_pct_, [] { return PortionerSettings{}.fill_share * 100; });
+        track_spin(page, portioner_g_, [] { return PortionerSettings{}.max_g; });
 
         auto csv = [this] {
             const Menu *m = menu();
@@ -2104,6 +2115,7 @@ QWidget *MainWindow::build_settings()
         row->setSpacing(space::sm);
         row->addWidget(field("Cup capacity", portioner_ml_));
         row->addWidget(field("Flag portions over", portioner_pct_));
+        row->addWidget(field("or heavier than", portioner_g_));
         row->addWidget(portioner_usable_, 0, Qt::AlignBottom);
         row->addStretch(1);
         row->addWidget(copy, 0, Qt::AlignBottom);
@@ -3308,6 +3320,7 @@ PortionerSettings MainWindow::portioner_settings() const
     PortionerSettings p;
     if (portioner_ml_) p.capacity_ml = portioner_ml_->value();
     if (portioner_pct_) p.fill_share = portioner_pct_->value() / 100.0;
+    if (portioner_g_) p.max_g = portioner_g_->value();
     return p;
 }
 
@@ -3453,19 +3466,25 @@ void MainWindow::update_portioner_table()
     const PortionerSettings ps = portioner_settings();
     const std::vector<PortionerRow> rows = portioner_table(*m, curves_, ps);
     const QString pct = QString("%1%").arg(std::round(ps.fill_share * 100));
-    portioner_usable_->setText(QString("One cup holds <b>%1 ml</b> before a portion is flagged.")
-                                   .arg(ps.usable_ml(), 0, 'f', 0));
+    portioner_usable_->setText(
+        ps.weight_limited()
+            ? QString("One cup holds <b>%1 ml</b> or <b>%2 g</b>, whichever comes first, before a "
+                      "portion is flagged.").arg(ps.usable_ml(), 0, 'f', 0).arg(ps.max_g, 0, 'f', 0)
+            : QString("One cup holds <b>%1 ml</b> before a portion is flagged.")
+                  .arg(ps.usable_ml(), 0, 'f', 0));
 
     portioner_table_->setHorizontalHeaderLabels(
-        {"Ingredient", "Kind", "Curve", "ml per 100 g", QString("Fits at %1").arg(pct),
+        {"Ingredient", "Kind", "Curve", "ml per 100 g", "One cup holds",
          "Fits to brim", "Portion", "Max dispense", "Cups at max"});
     const QStringList tips = {
         "",
         "",
         "Where the mass-to-volume curve comes from (see Volume per gram)",
         "Volume of 100 g, unloaded, at the menu portion",
-        QString("Grams that fill %1 ml, the most a portion may take before it is counted as "
-                "needing a second cup").arg(ps.usable_ml(), 0, 'f', 0),
+        QString("The most a portion may take before it is counted as needing a second cup: the "
+                "grams that fill %1 ml (%2 of the cup)%3. ⚖ marks where weight is the limit.")
+            .arg(ps.usable_ml(), 0, 'f', 0).arg(pct)
+            .arg(ps.weight_limited() ? QString(", at most %1 g").arg(ps.max_g, 0, 'f', 0) : QString()),
         QString("Grams that fill the whole %1 ml cup").arg(ps.capacity_ml, 0, 'f', 0),
         "The largest menu portion, its volume and the share of one cup it fills",
         "max_dispense_weight_g, and the share of one cup it fills. Volume Fill can top a "
@@ -3484,8 +3503,11 @@ void MainWindow::update_portioner_table()
         if (c.grams <= 0) return cell("—", true);
         auto *item = cell(QString("%1 g · %2%").arg(std::round(c.grams)).arg(std::round(c.share * 100)),
                           true);
-        item->setToolTip(QString("%1 ml, %2 cup%3").arg(std::round(c.ml)).arg(c.cups)
-                             .arg(c.cups == 1 ? "" : "s"));
+        item->setToolTip(QString("%1 ml, %2 cup%3%4").arg(std::round(c.ml)).arg(c.cups)
+                             .arg(c.cups == 1 ? "" : "s")
+                             .arg(c.over_weight ? QString(", by weight (over %1 g a cup)")
+                                                      .arg(ps.max_g, 0, 'f', 0)
+                                                : QString()));
         if (c.flagged()) {
             item->setForeground(pal.over);
             QFont bold = item->font();
@@ -3511,7 +3533,13 @@ void MainWindow::update_portioner_table()
         const double ml_per_100 = r.portion.grams > 0 ? r.portion.ml / r.portion.grams * 100
                                   : r.g_to_brim > 0 ? ps.capacity_ml / r.g_to_brim * 100 : 0.0;
         portioner_table_->setItem(i, 3, cell(QString("%1 ml").arg(ml_per_100, 0, 'f', 0), true));
-        auto *fits = cell(QString("%1 g").arg(std::round(r.g_at_threshold)), true);
+        auto *fits = cell(QString("%1%2 g").arg(r.weight_bound() ? "\u2696 " : "")
+                              .arg(std::round(r.g_per_cup)), true);
+        fits->setToolTip(r.weight_bound()
+                             ? QString("Capped by the %1 g weight limit; %2 g would fill %3 ml.")
+                                   .arg(ps.max_g, 0, 'f', 0).arg(std::round(r.g_at_threshold))
+                                   .arg(ps.usable_ml(), 0, 'f', 0)
+                             : QString("Fills %1 ml (%2 of the cup).").arg(ps.usable_ml(), 0, 'f', 0).arg(pct));
         QFont bold = fits->font();
         bold.setBold(true);
         fits->setFont(bold);
@@ -3535,10 +3563,10 @@ void MainWindow::update_portioner_table()
                                  "Sauces go in sauce cups, not a station's portioner cup.")
                              .arg(qs(m->brand));
     if (over_portion > 0 || over_max > 0)
-        note += QString(" <span style='color:%1'>%2 ingredient%3 past %4 of a cup at the menu "
-                        "portion, %5 at the max dispense weight.</span>")
+        note += QString(" <span style='color:%1'>%2 ingredient%3 past one cup at the menu "
+                        "portion, %4 at the max dispense weight.</span>")
                     .arg(pal.over.name()).arg(over_portion).arg(over_portion == 1 ? "" : "s")
-                    .arg(pct).arg(over_max);
+                    .arg(over_max);
     portioner_note_->setText(note);
 }
 
@@ -3559,19 +3587,20 @@ void MainWindow::alert_portioner(const QString &brand)
             if (r.portioner.empty()) continue;
             QStringList parts;
             for (const PortionerCheck &c : r.portioner)
-                parts << QString("%1 %2 g ≈ %3 ml (%4 cups)")
+                parts << QString("%1 %2 g ≈ %3 ml (%4 cups%5)")
                              .arg(qs(c.ingredient)).arg(std::round(c.grams))
-                             .arg(std::round(c.ml)).arg(c.cups);
+                             .arg(std::round(c.ml)).arg(c.cups)
+                             .arg(c.over_weight ? ", by weight" : "");
             lines << QString("• %1: %2").arg(qs(r.recipe), parts.join(", "));
         }
         if (lines.isEmpty()) return;
         QMessageBox box(this);
         box.setIcon(QMessageBox::Warning);
         box.setWindowTitle("Portioner cups");
-        box.setText(QString("%1 recipe%2 in %3 dispense more than %4% of a %5 ml portioner cup "
-                            "of an ingredient, so those stations cannot fill ahead of the bowl.")
+        box.setText(QString("%1 recipe%2 in %3 dispense more than one portioner cup (%4) of an "
+                            "ingredient, so those stations cannot fill ahead of the bowl.")
                         .arg(lines.size()).arg(lines.size() == 1 ? "" : "s").arg(brand)
-                        .arg(std::round(ps.fill_share * 100)).arg(ps.capacity_ml, 0, 'f', 0));
+                        .arg(qs(portioner_limit_text(ps))));
         box.setInformativeText(lines.join("\n"));
         QPushButton *settings = box.addButton("Portioner settings…", QMessageBox::ActionRole);
         box.addButton(QMessageBox::Ok);
@@ -3987,19 +4016,21 @@ void MainWindow::recompute()
         const std::vector<PortionerCheck> flags = portioner_flags(r.items, ps);
         QStringList parts;
         for (const PortionerCheck &c : flags)
-            parts << QString("<b>%1</b> %2 g ≈ %3 ml: <b>%4 cups</b> (%5% of one)")
+            parts << QString("<b>%1</b> %2 g ≈ %3 ml: <b>%4 cups</b> (%5)")
                          .arg(qs(c.ingredient).toHtmlEscaped()).arg(std::round(c.grams))
-                         .arg(std::round(c.ml)).arg(c.cups).arg(std::round(c.share * 100));
+                         .arg(std::round(c.ml)).arg(c.cups)
+                         .arg(c.over_weight ? QString("over %1 g").arg(ps.max_g, 0, 'f', 0)
+                                            : QString("%1% of one").arg(std::round(c.share * 100)));
         verdict_portioner_->setText(
-            QString("<span style='color:%1'>\u26a0 Over %2% of a portioner cup — %3. %4 "
+            QString("<span style='color:%1'>\u26a0 Over one portioner cup — %2. %3 "
                     "cannot be filled ahead of the bowl.</span>")
-                .arg(pal.over.name()).arg(std::round(ps.fill_share * 100)).arg(parts.join("; "))
+                .arg(pal.over.name()).arg(parts.join("; "))
                 .arg(flags.size() == 1 ? "Its station" : "Their stations"));
         verdict_portioner_->setToolTip(
-            QString("A portioner cup holds %1 ml; a portion over %2 ml is counted as needing "
+            QString("A portioner cup holds %1 ml; a portion over %2 is counted as needing "
                     "another. Settings → Portioner cups lists what one cup holds of each "
                     "ingredient.")
-                .arg(ps.capacity_ml, 0, 'f', 0).arg(ps.usable_ml(), 0, 'f', 0));
+                .arg(ps.capacity_ml, 0, 'f', 0).arg(qs(portioner_limit_text(ps))));
         verdict_portioner_->setVisible(!flags.empty());
         if (!flags.empty() && accent_border != pal.over) accent_border = pal.over;
     }
@@ -4416,11 +4447,9 @@ void MainWindow::show_report()
                                           && r.volume.sim.fill.p_over_room > risk_pct_->value() / 100;
                                }))
             .arg(audit.rows.size());
-    assumptions += QString(" Portions over %1% of a %2 ml portioner cup (%3 ml) at Volume Fill's "
-                           "dispensed grams are flagged.")
-                       .arg(std::round(ps.fill_share * 100))
-                       .arg(ps.capacity_ml, 0, 'f', 0)
-                       .arg(ps.usable_ml(), 0, 'f', 0);
+    assumptions += QString(" Portions over one portioner cup (%1) at Volume Fill's dispensed "
+                           "grams are flagged.")
+                       .arg(qs(portioner_limit_text(ps)));
 
     ReportDialog dialog(audit, assumptions, risk_pct_->value() / 100, this);
     connect(&dialog, &ReportDialog::recipe_chosen, this,

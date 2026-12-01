@@ -659,9 +659,12 @@ void BowlBuilder::recompute()
             amount_tip << QString("More than the robot dispenses of it: this menu's max is %1 g.")
                               .arg(std::round(it.max_g));
         if (cup.flagged())
-            amount_tip << QString("Needs %1 portioner cups (%2 ml, %3% of one), so its station "
+            amount_tip << QString("Needs %1 portioner cups (%2 ml, %3% of one%4), so its station "
                                   "cannot fill it ahead of the bowl.")
-                              .arg(cup.cups).arg(std::round(cup.ml)).arg(std::round(cup.share * 100));
+                              .arg(cup.cups).arg(std::round(cup.ml)).arg(std::round(cup.share * 100))
+                              .arg(cup.over_weight ? QString("; over the %1 g limit")
+                                                         .arg(portioner.max_g, 0, 'f', 0)
+                                                   : QString());
         row.amount->setToolTip(amount_tip.join("\n"));
         const BowlCostLine *line = i < cost.lines.size() ? &cost.lines[i] : nullptr;
         row.cost->setText(line ? QString("$%1%2").arg(line->cost, 0, 'f', 2)
@@ -730,17 +733,17 @@ void BowlBuilder::recompute()
     if (!cup_flags.empty()) {
         QStringList parts;
         for (const PortionerCheck &c : cup_flags)
-            parts << QString("%1 %2 g (%3 ml): <b>%4 cups</b>")
-                         .arg(qs(c.ingredient)).arg(std::round(c.grams)).arg(std::round(c.ml)).arg(c.cups);
+            parts << QString("%1 %2 g (%3 ml): <b>%4 cups</b>%5")
+                         .arg(qs(c.ingredient)).arg(std::round(c.grams)).arg(std::round(c.ml)).arg(c.cups)
+                         .arg(c.over_weight ? " by weight" : "");
         portioner_note_->setText(
-            QString("<span style='color:%1'>\u26a0 More than %2% of a portioner cup: %3. Its "
+            QString("<span style='color:%1'>\u26a0 More than a portioner cup (%2): %3. Its "
                     "station cannot fill ahead of the bowl.</span>")
-                .arg(pal.over.name()).arg(std::round(portioner.fill_share * 100)).arg(parts.join(", ")));
-        portioner_note_->setToolTip(QString("A portioner cup holds %1 ml; a portion over %2 ml (%3%) "
+                .arg(pal.over.name()).arg(qs(portioner_limit_text(portioner))).arg(parts.join(", ")));
+        portioner_note_->setToolTip(QString("A portioner cup holds %1 ml; a portion over %2 "
                                             "is counted as needing another. Settings → Portioner cups.")
                                         .arg(portioner.capacity_ml, 0, 'f', 0)
-                                        .arg(portioner.usable_ml(), 0, 'f', 0)
-                                        .arg(std::round(portioner.fill_share * 100)));
+                                        .arg(qs(portioner_limit_text(portioner))));
     }
     portioner_note_->setVisible(!cup_flags.empty());
 

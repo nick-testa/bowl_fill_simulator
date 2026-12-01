@@ -1598,13 +1598,24 @@ int main()
     std::printf("\nPortioner cups\n");
     {
         const double kMl = CurveSet::kMlPerFlOz;
-        PortionerSettings ps; // 698 ml, 85%
-        expect_near("usable is capacity times the threshold", ps.usable_ml(), 698 * 0.85, 1e-9);
-        expect_near("nothing takes no cup", portioner_cups(0, ps), 0, 0.01);
-        expect_near("a small portion takes one", portioner_cups(100, ps), 1, 0.01);
-        expect_near("exactly at the threshold is still one", portioner_cups(ps.usable_ml(), ps), 1, 0.01);
-        expect_near("just past it takes two", portioner_cups(ps.usable_ml() + 0.5, ps), 2, 0.01);
-        expect_near("past two cups' worth takes three", portioner_cups(2 * ps.usable_ml() + 1, ps), 3, 0.01);
+        PortionerSettings ps; // 666 ml, 85%, 300 g
+        expect_near("usable is capacity times the threshold", ps.usable_ml(), 666 * 0.85, 1e-9);
+        expect_near("the weight limit defaults to 300 g", ps.max_g, 300, 1e-9);
+        expect_near("nothing takes no cup", portioner_cups(0, 0, ps), 0, 0.01);
+        expect_near("a small portion takes one", portioner_cups(100, 100, ps), 1, 0.01);
+        expect_near("exactly at the threshold is still one", portioner_cups(ps.usable_ml(), 100, ps), 1, 0.01);
+        expect_near("just past it takes two", portioner_cups(ps.usable_ml() + 0.5, 100, ps), 2, 0.01);
+        expect_near("past two cups' worth takes three", portioner_cups(2 * ps.usable_ml() + 1, 100, ps), 3, 0.01);
+        expect_near("exactly 300 g is still one", portioner_cups(100, 300, ps), 1, 0.01);
+        expect_near("past 300 g takes two, however small", portioner_cups(100, 301, ps), 2, 0.01);
+        expect_near("past 600 g takes three", portioner_cups(100, 601, ps), 3, 0.01);
+        expect_near("the larger of the two counts wins", portioner_cups(2 * ps.usable_ml() + 1, 301, ps), 3, 0.01);
+        {
+            PortionerSettings unlimited = ps;
+            unlimited.max_g = 0;
+            expect_near("a 0 g limit means no limit", portioner_cups(100, 5000, unlimited), 1, 0.01);
+        }
+        expect_eq("the limit text names both", portioner_limit_text(ps), "85% of 666 ml (566 ml) or 300 g");
 
         // 10 ml per g, flat: 59.33 g fills the threshold.
         BowlItem flat;
@@ -1620,11 +1631,22 @@ int main()
         expect_near("grams_in_ml inverts the curve", curved.volume_oz(g) * kMl, ps.capacity_ml, 1e-6);
         const PortionerCheck c = portioner_check(flat, 70, ps);
         expect_near("a check reads the unloaded volume", c.ml, 700, 1e-6);
-        expect_near("its share is of the brim", c.share, 700 / 698.0, 1e-9);
+        expect_near("its share is of the brim", c.share, 700 / 666.0, 1e-9);
         expect_true("700 ml is flagged", c.flagged());
+        expect_true("by volume, not weight", !c.over_weight);
+        {
+            // 0.5 ml per g: 400 g is 200 ml, well inside the cup, but over 300 g.
+            BowlItem dense = flat;
+            dense.flat_oz_per_100g = 50 / kMl;
+            const PortionerCheck d = portioner_check(dense, 400, ps);
+            expect_near("a dense portion takes two cups by weight", d.cups, 2, 0.01);
+            expect_true("and says so", d.over_weight && d.flagged());
+            expect_near("its weight share is of 300 g", d.weight_share, 400 / 300.0, 1e-9);
+            expect_true("and 300 g of it is fine", !portioner_check(dense, 300, ps).flagged());
+        }
         ps.fill_share = 1.0;
         expect_true("a 100% threshold still flags past the brim", portioner_check(flat, 70, ps).flagged());
-        expect_true("and not at 69 g", !portioner_check(flat, 69, ps).flagged());
+        expect_true("and not at 66 g", !portioner_check(flat, 66, ps).flagged());
 
         flat.final_g = 70;
         BowlItem other = flat;
@@ -1641,7 +1663,11 @@ int main()
             nonempty_lines(portioner_table_csv("Farmstand", rows, PortionerSettings{}));
         expect_near("CSV has a header and one line per row", lines.size(), rows.size() + 1, 0.01);
         expect_true("the header names the threshold and capacity",
-                    lines.front().find(",g_at_85_pct,g_to_brim_698_ml,") != std::string::npos);
+                    lines.front().find(",g_at_85_pct,g_to_brim_666_ml,g_per_cup_max_300_g,") != std::string::npos);
+        bool capped = true;
+        for (const PortionerRow &r : rows)
+            if (std::fabs(r.g_per_cup - std::min(r.g_at_threshold, 300.0)) > 1e-9) capped = false;
+        expect_true("one cup holds the threshold's grams, capped at 300 g", capped);
         bool rectangular = true;
         for (const std::string &line : lines)
             if (csv_fields(line) != csv_fields(lines.front())) rectangular = false;
@@ -1717,7 +1743,7 @@ int main()
         chicken = rice;
         chicken.name = "Chicken";
         chicken.kind = Kind::Protein;
-        chicken.flat_oz_per_100g = 100; // 200 g: ~5900 ml, nine cups at 85% of 698 ml
+        chicken.flat_oz_per_100g = 100; // 200 g: ~5900 ml, eleven cups at 85% of 666 ml
         mystery = rice;
         mystery.name = "Mystery";
         const PortionerSettings ps;
@@ -2117,8 +2143,8 @@ int main()
                 const PortionerCheck small = portioner_check(it, 200, ps), big = portioner_check(it, 450, ps);
                 std::printf("  note %s: 200 g = %.0f ml, 450 g = %.0f ml\n", chicken->name.c_str(), small.ml, big.ml);
                 expect_near("200 g of chicken fits one portioner cup", small.cups, 1, 0.01);
-                const double fits = grams_in_ml(it, ps.usable_ml());
-                std::printf("  note one cup holds %.0f g of it at 85%%\n", fits);
+                const double fits = std::min(grams_in_ml(it, ps.usable_ml()), ps.max_g);
+                std::printf("  note one cup holds %.0f g of it at 85%% or 300 g\n", fits);
                 expect_true("just under what one cup holds prefills", !portioner_check(it, fits - 5, ps).flagged());
                 expect_true("just over it takes a second cup", portioner_check(it, fits + 5, ps).flagged());
                 expect_true("450 g takes more room than 200 g", big.ml > small.ml);

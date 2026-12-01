@@ -385,6 +385,7 @@ private:
     // Portioner cups: each station's cup, and what it holds of each ingredient.
     QDoubleSpinBox *portioner_ml_ = nullptr;
     QDoubleSpinBox *portioner_pct_ = nullptr;
+    QDoubleSpinBox *portioner_g_ = nullptr; ///< the cup's weight limit
     QLabel *portioner_usable_ = nullptr;
     QTableWidget *portioner_table_ = nullptr;
     QLabel *portioner_note_ = nullptr;
